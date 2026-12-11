@@ -28,6 +28,13 @@ struct AccountView: View {
         return "\(short) (\(build))"
     }
 
+    private var alertsDetail: String {
+        let scheduler = AlertScheduler.shared
+        if !scheduler.preferences.isEnabled { return "Desactivadas" }
+        if scheduler.status == .denied { return "Desactivadas en Ajustes" }
+        return "Antes de cada fecha"
+    }
+
     var body: some View {
         NavigationStack {
             List {
@@ -106,6 +113,29 @@ struct AccountView: View {
                     Text(library.hasStudy
                          ? "Tu media por año, por \(library.degree.termName.isEmpty ? "periodo" : library.degree.termName.lowercased()) y la de todo el estudio, y la de tus estudios anteriores."
                          : "El expediente de tus estudios anteriores.")
+                }
+
+                Section {
+                    NavigationLink {
+                        AlertsSettingsView()
+                    } label: {
+                        AccountRow(title: "Notificaciones", detail: alertsDetail, symbol: "bell.badge")
+                    }
+                    #if os(iOS)
+                    NavigationLink {
+                        CalendarSyncView()
+                    } label: {
+                        AccountRow(
+                            title: "Calendario",
+                            detail: CalendarSync.shared.isEnabled ? "Tus fechas en «\(CalendarSync.shared.calendar?.title ?? "Grade")»" : "Tus fechas en Calendario, Google o Notion",
+                            symbol: "calendar.badge.plus"
+                        )
+                    }
+                    #endif
+                } header: {
+                    Text("Alertas")
+                } footer: {
+                    Text("Cuándo avisarte de tus exámenes, controles y entregas, y llevarlos a tu calendario.")
                 }
 
                 Section("Datos") {

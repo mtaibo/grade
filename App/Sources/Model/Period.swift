@@ -266,6 +266,7 @@ struct ArchivedStudy: Identifiable, Codable, Equatable {
     var courses: [Course]
     var selections: [CustomSelection] = []
     var archivedAt = Date.now
+    var schedules: [ClassSchedule]?
 
     var subjectIDs: [SubjectRecord.ID] { courses.flatMap(\.subjects).map(\.id) }
 }

@@ -38,6 +38,9 @@ struct SubjectRecord: Identifiable, Codable, Equatable {
     var extraordinaryEntries: [String: GradeEntry]
     var ordinaryExamDate: Date?
     var extraordinaryExamDate: Date?
+    /// When each sitting's exam ends, if it was given (a three-hour exam).
+    var ordinaryExamEndDate: Date?
+    var extraordinaryExamEndDate: Date?
     /// The degree-wide term (cuatrimestre) it's taught in — 3 is the first term of the second
     /// year. `nil` for a year-long subject. The UI shows it relative to the year (see `Period`).
     var term: Int?
@@ -62,6 +65,11 @@ struct SubjectRecord: Identifiable, Codable, Equatable {
     var annotations = ""
     /// How the final grade goes on the transcript: each subject's guide says its own.
     var rounding = GradeRounding.standard
+    /// What each date does about notifications, by `AlertableDate.key`; a date that isn't here
+    /// follows Cuenta → Alertas.
+    var alerts: [String: DateAlert] = [:]
+    /// No notifications for this subject at all.
+    var mutesAlerts = false
 
     init(id: UUID = UUID(), subject: Subject, entries: [String: GradeEntry] = [:], term: Int? = nil) {
         self.id = id
@@ -80,6 +88,8 @@ struct SubjectRecord: Identifiable, Codable, Equatable {
         extraordinaryEntries = try container.decodeIfPresent([String: GradeEntry].self, forKey: .extraordinaryEntries) ?? [:]
         ordinaryExamDate = try container.decodeIfPresent(Date.self, forKey: .ordinaryExamDate)
         extraordinaryExamDate = try container.decodeIfPresent(Date.self, forKey: .extraordinaryExamDate)
+        ordinaryExamEndDate = try container.decodeIfPresent(Date.self, forKey: .ordinaryExamEndDate)
+        extraordinaryExamEndDate = try container.decodeIfPresent(Date.self, forKey: .extraordinaryExamEndDate)
         term = try container.decodeIfPresent(Int.self, forKey: .term)
         isPerTerm = try container.decodeIfPresent(Bool.self, forKey: .isPerTerm) ?? false
         symbol = try container.decodeIfPresent(String.self, forKey: .symbol)
@@ -90,6 +100,8 @@ struct SubjectRecord: Identifiable, Codable, Equatable {
         hasHonors = try container.decodeIfPresent(Bool.self, forKey: .hasHonors) ?? false
         annotations = try container.decodeIfPresent(String.self, forKey: .annotations) ?? ""
         rounding = (try? container.decodeIfPresent(GradeRounding.self, forKey: .rounding)) ?? .standard
+        alerts = (try? container.decodeIfPresent([String: DateAlert].self, forKey: .alerts)) ?? [:]
+        mutesAlerts = try container.decodeIfPresent(Bool.self, forKey: .mutesAlerts) ?? false
     }
 
     func isNotPresented(in session: Convocatoria) -> Bool {
@@ -118,6 +130,13 @@ struct SubjectRecord: Identifiable, Codable, Equatable {
         switch session {
         case .ordinary: ordinaryExamDate
         case .extraordinary: extraordinaryExamDate
+        }
+    }
+
+    func examEndDate(for session: Convocatoria) -> Date? {
+        switch session {
+        case .ordinary: ordinaryExamEndDate
+        case .extraordinary: extraordinaryExamEndDate
         }
     }
 
@@ -263,6 +282,8 @@ final class Library {
     private(set) var hasStudy = true
     /// Home-screen views made by hand from any subjects (see `CustomSelection`).
     private(set) var selections: [CustomSelection] = []
+    /// Class timetables of the current study, each for its own dates (see `ClassSchedule`).
+    private(set) var schedules: [ClassSchedule] = []
     /// `nil` for a simulation: it lives only in memory and never touches the real library.
     @ObservationIgnored private let fileURL: URL?
     /// Studies put away to start another, newest last.
@@ -290,6 +311,7 @@ final class Library {
         var selections: [CustomSelection]?
         var archives: [ArchivedStudy]?
         var hasStudy: Bool?
+        var schedules: [ClassSchedule]?
     }
 
     /// Both allow NaN and infinity, so a stray non-number can never make every later save fail.
@@ -332,6 +354,7 @@ final class Library {
             selections = snapshot.selections ?? []
             archives = snapshot.archives ?? []
             hasStudy = snapshot.hasStudy ?? true
+            schedules = snapshot.schedules ?? []
         } else if let data, let courses = try? Self.fileDecoder.decode([Course].self, from: data) {
             // The first file format was a bare list of courses.
             self.courses = courses
@@ -476,17 +499,88 @@ final class Library {
         mutateRecord(recordID) { $0.annotations = text }
     }
 
+    /// Moving the start moves the end with it, so the exam keeps its length; clearing it clears both.
     func setExamDate(_ date: Date?, for session: Convocatoria, in recordID: SubjectRecord.ID) {
         mutateRecord(recordID) { record in
+            let end = Self.shifted(record.examEndDate(for: session), from: record.examDate(for: session), to: date)
             switch session {
-            case .ordinary: record.ordinaryExamDate = date
-            case .extraordinary: record.extraordinaryExamDate = date
+            case .ordinary:
+                record.ordinaryExamDate = date
+                record.ordinaryExamEndDate = end
+            case .extraordinary:
+                record.extraordinaryExamDate = date
+                record.extraordinaryExamEndDate = end
             }
         }
     }
 
+    /// `nil` takes the end away. Never before the start.
+    func setExamEndDate(_ end: Date?, for session: Convocatoria, in recordID: SubjectRecord.ID) {
+        mutateRecord(recordID) { record in
+            guard let start = record.examDate(for: session) else { return }
+            let end = end.map { max($0, start) }
+            switch session {
+            case .ordinary: record.ordinaryExamEndDate = end
+            case .extraordinary: record.extraordinaryExamEndDate = end
+            }
+        }
+    }
+
+    func setAlert(_ alert: DateAlert, for key: String, in recordID: SubjectRecord.ID) {
+        mutateRecord(recordID) { $0.setAlert(alert, for: key) }
+    }
+
+    func setMutesAlerts(_ mutes: Bool, in recordID: SubjectRecord.ID) {
+        mutateRecord(recordID) { $0.mutesAlerts = mutes }
+    }
+
     func setGradeDate(_ date: Date?, forLeaf leaf: String, in recordID: SubjectRecord.ID) {
-        mutateRecord(recordID) { $0.subject.root.setDate(date, forLeaf: leaf) }
+        mutateRecord(recordID) { record in
+            record.subject.root.updateGrades { grade in
+                guard grade.name == leaf else { return }
+                grade.endDate = Self.shifted(grade.endDate, from: grade.date, to: date)
+                grade.date = date
+            }
+        }
+    }
+
+    func setGradeEndDate(_ end: Date?, forLeaf leaf: String, in recordID: SubjectRecord.ID) {
+        mutateRecord(recordID) { record in
+            record.subject.root.updateGrades { grade in
+                guard grade.name == leaf, let start = grade.date else { return }
+                grade.endDate = end.map { max($0, start) }
+            }
+        }
+    }
+
+    /// The end that keeps the same length after the start moves from `old` to `new`.
+    private static func shifted(_ end: Date?, from old: Date?, to new: Date?) -> Date? {
+        guard let end, let old, let new else { return nil }
+        return new.addingTimeInterval(end.timeIntervalSince(old))
+    }
+
+    // MARK: Timetable
+
+    /// Adds the schedule, or replaces the one with its id.
+    func saveSchedule(_ schedule: ClassSchedule) {
+        if let index = schedules.firstIndex(where: { $0.id == schedule.id }) {
+            schedules[index] = schedule
+        } else {
+            schedules.append(schedule)
+        }
+        schedules.sort { $0.startDate < $1.startDate }
+        save()
+    }
+
+    func updateSchedule(_ id: ClassSchedule.ID, _ body: (inout ClassSchedule) -> Void) {
+        guard let index = schedules.firstIndex(where: { $0.id == id }) else { return }
+        body(&schedules[index])
+        save()
+    }
+
+    func deleteSchedule(id: ClassSchedule.ID) {
+        schedules.removeAll { $0.id == id }
+        save()
     }
 
     func update(_ record: SubjectRecord) {
@@ -690,6 +784,7 @@ final class Library {
         backup.includesGrades = options.includesGrades
         backup.scope = options.scope == .all ? nil : options.scope.title(in: degree)
         backup.archives = archives
+        backup.schedules = options.scope == .all && !schedules.isEmpty ? schedules : nil
         return backup
     }
 
@@ -701,6 +796,7 @@ final class Library {
         degree = backup.degree
         hasStudy = true
         selections = backup.selections ?? []
+        schedules = backup.schedules ?? []
         normalize()
         addArchives(of: backup)
         // The guides of subjects that are gone go too; one the copy still has keeps its guide
@@ -743,6 +839,10 @@ final class Library {
                 selections.append(selection)
             }
         }
+        for schedule in backup.schedules ?? [] {
+            schedules.removeAll { $0.id == schedule.id }
+            schedules.append(schedule)
+        }
         normalize()
         addArchives(of: backup)
         restoreGuides(of: backup)
@@ -771,9 +871,10 @@ final class Library {
     /// Puts the current study away, subjects, grades, views and guides included, and leaves no
     /// current study until one is created or resumed.
     func archiveCurrentStudy() {
-        archives.append(ArchivedStudy(degree: degree, courses: courses, selections: selections))
+        archives.append(ArchivedStudy(degree: degree, courses: courses, selections: selections, schedules: schedules.isEmpty ? nil : schedules))
         courses = []
         selections = []
+        schedules = []
         degree = DegreeSettings()
         hasStudy = false
         save()
@@ -792,12 +893,13 @@ final class Library {
         guard let index = archives.firstIndex(where: { $0.id == id }) else { return }
         let resumed = archives.remove(at: index)
         if courses.contains(where: { !$0.subjects.isEmpty }) {
-            archives.append(ArchivedStudy(degree: degree, courses: courses, selections: selections))
+            archives.append(ArchivedStudy(degree: degree, courses: courses, selections: selections, schedules: schedules.isEmpty ? nil : schedules))
         }
         courses = resumed.courses
         degree = resumed.degree
         hasStudy = true
         selections = resumed.selections
+        schedules = resumed.schedules ?? []
         normalize()
         save()
     }
@@ -816,6 +918,7 @@ final class Library {
         hasStudy = true
         selections = []
         archives = []
+        schedules = []
         save()
     }
 
@@ -836,7 +939,8 @@ final class Library {
         var items: [String: SyncItem] = [:]
         func add(_ item: SyncItem) { items[item.name] = item }
         add(SyncItem(name: SyncItem.studyName, data: try encoder.encode(SyncedStudy(
-            degree: degree, hasStudy: hasStudy, selections: selections, order: courses.flatMap(\.subjects).map(\.id)
+            degree: degree, hasStudy: hasStudy, selections: selections, order: courses.flatMap(\.subjects).map(\.id),
+            schedules: schedules
         ))))
         for course in courses {
             for record in course.subjects {
@@ -872,6 +976,8 @@ final class Library {
                     hasStudy = study.hasStudy
                     selections = study.selections
                     order = study.order
+                    // Older versions don't send it: what's here stays.
+                    if let synced = study.schedules { schedules = synced }
                 } else if let id = Self.id(in: name, prefix: "subject-"), let synced = try? decoder.decode(SyncedSubject.self, from: data) {
                     removeSubject(id)
                     courses[courseIndex(forYear: max(synced.year, 1))].subjects.append(synced.record)
@@ -926,7 +1032,7 @@ final class Library {
         guard let fileURL, !isWaitingForFile else { return }
         do {
             try FileManager.default.createDirectory(at: fileURL.deletingLastPathComponent(), withIntermediateDirectories: true)
-            let data = try Self.fileEncoder.encode(Snapshot(courses: courses, degree: degree, selections: selections, archives: archives, hasStudy: hasStudy))
+            let data = try Self.fileEncoder.encode(Snapshot(courses: courses, degree: degree, selections: selections, archives: archives, hasStudy: hasStudy, schedules: schedules))
             try data.write(to: fileURL, options: .atomic)
             let changed = lastSaved != nil && lastSaved != data
             lastSaved = data

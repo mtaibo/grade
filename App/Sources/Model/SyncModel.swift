@@ -77,6 +77,8 @@ struct SyncedStudy: Codable, Equatable {
     var selections: [CustomSelection]
     /// Subjects in the order they're shown, so reordering doesn't resend every one of them.
     var order: [UUID]
+    /// Absent from versions before the timetable.
+    var schedules: [ClassSchedule]?
 }
 
 /// What a subject's record holds.

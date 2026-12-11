@@ -32,6 +32,8 @@ struct GradeCommands: Commands {
         CommandGroup(before: .toolbar) {
             Button("Calendario") { selectedTab = .calendar }
                 .keyboardShortcut("1")
+            Button("Horario") { selectedTab = .schedule }
+                .keyboardShortcut("4")
             Button("Asignaturas") { selectedTab = .subjects }
                 .keyboardShortcut("2")
             Button("Cuenta") { selectedTab = .account }

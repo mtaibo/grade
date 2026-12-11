@@ -31,6 +31,8 @@ struct GradeBackup: Codable {
     var archives: [ArchivedStudy]?
     /// The app's colour and icon, when the copy asked for them. Absent in older copies.
     var appearance: AppearanceBackup?
+    /// Class timetables, in a full copy. Absent in older copies.
+    var schedules: [ClassSchedule]?
 
     var subjectCount: Int { courses.reduce(0) { $0 + $1.subjects.count } }
 }

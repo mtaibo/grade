@@ -28,6 +28,8 @@ public struct Grade: Sendable, Equatable, Codable {
     /// When it's due or taken (a lab hand-in, an exam). Not used by the calculation — it's the
     /// "fecha" the brief's data model (§6) puts on each node, so it travels with its grade.
     public var date: Date?
+    /// When it ends, if it lasts (a three-hour exam). Only with `date`; presentation only.
+    public var endDate: Date?
     /// How the teacher gives this grade — points, a percentage or letters. Presentation only: the
     /// app converts what's typed to `scaleMax` before the engine sees it. `nil` means points.
     public var inputStyle: GradeInputStyle?
@@ -41,6 +43,7 @@ public struct Grade: Sendable, Equatable, Codable {
         minimum: Minimum? = nil,
         recovery: Recovery? = nil,
         date: Date? = nil,
+        endDate: Date? = nil,
         inputStyle: GradeInputStyle? = nil
     ) {
         self.id = id
@@ -51,6 +54,7 @@ public struct Grade: Sendable, Equatable, Codable {
         self.minimum = minimum
         self.recovery = recovery
         self.date = date
+        self.endDate = endDate
         self.inputStyle = inputStyle
     }
 }
