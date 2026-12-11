@@ -1,0 +1,12 @@
+{
+  "name": "grade-mcp",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "test": "node --experimental-strip-types --experimental-sqlite --test test/*.test.ts",
+    "dev": "npx wrangler dev",
+    "deploy": "npx wrangler deploy",
+    "db:migrate:local": "npx wrangler d1 execute grade-mcp --local --file=./schema.sql",
+    "db:migrate:remote": "npx wrangler d1 execute grade-mcp --remote --file=./schema.sql"
+  }
+}

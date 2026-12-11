@@ -1,0 +1,474 @@
+import {
+  normalizePairingCode,
+  randomToken,
+  randomUUID,
+  sha256Base64Url,
+  sha256Hex,
+  timingSafeEqual,
+} from "./crypto.ts";
+import { jsonResponse } from "./channels.ts";
+import type { D1Database } from "./types.ts";
+
+const AUTH_CODE_TTL_MS = 2 * 60 * 1000; // 2 minutes
+
+export function handleProtectedResourceMetadata(origin: string): Response {
+  return jsonResponse({
+    resource: `${origin}/mcp`,
+    authorization_servers: [origin],
+    bearer_methods_supported: ["header"],
+    scopes_supported: ["read"],
+  });
+}
+
+export function handleAuthorizationServerMetadata(origin: string): Response {
+  return jsonResponse({
+    issuer: origin,
+    authorization_endpoint: `${origin}/oauth/authorize`,
+    token_endpoint: `${origin}/oauth/token`,
+    registration_endpoint: `${origin}/oauth/register`,
+    response_types_supported: ["code"],
+    grant_types_supported: ["authorization_code"],
+    code_challenge_methods_supported: ["S256"],
+    token_endpoint_auth_methods_supported: ["none"],
+    scopes_supported: ["read"],
+  });
+}
+
+export async function handleRegisterClient(
+  request: Request,
+  db: D1Database,
+  nowMs = Date.now(),
+): Promise<Response> {
+  let body: Record<string, unknown>;
+  try {
+    body = (await request.json()) as Record<string, unknown>;
+  } catch {
+    return jsonResponse({ error: "invalid_client_metadata" }, 400);
+  }
+
+  const rawUris = body.redirect_uris;
+  if (!Array.isArray(rawUris) || rawUris.length === 0) {
+    return jsonResponse({ error: "invalid_redirect_uri", error_description: "redirect_uris is required" }, 400);
+  }
+
+  const redirectUris: string[] = [];
+  for (const item of rawUris) {
+    if (typeof item !== "string" || !isAllowedRedirectUri(item)) {
+      return jsonResponse({ error: "invalid_redirect_uri", error_description: `Invalid redirect_uri: ${String(item)}` }, 400);
+    }
+    redirectUris.push(item);
+  }
+
+  const rawName = typeof body.client_name === "string" ? body.client_name.trim() : "";
+  const clientName = rawName ? rawName.slice(0, 80) : "Cliente MCP";
+  const clientId = randomToken("cli_", 16);
+
+  await db
+    .prepare(
+      "INSERT INTO oauth_clients (client_id, client_name, redirect_uris, created_at) VALUES (?, ?, ?, ?)",
+    )
+    .bind(clientId, clientName, JSON.stringify(redirectUris), nowMs)
+    .run();
+
+  return jsonResponse(
+    {
+      client_id: clientId,
+      client_name: clientName,
+      redirect_uris: redirectUris,
+      grant_types: ["authorization_code"],
+      response_types: ["code"],
+      token_endpoint_auth_method: "none",
+      client_id_issued_at: Math.floor(nowMs / 1000),
+    },
+    201,
+  );
+}
+
+interface AuthorizeParams {
+  clientId: string;
+  redirectUri: string;
+  codeChallenge: string;
+  state: string;
+}
+
+export async function handleAuthorizeGet(
+  request: Request,
+  db: D1Database,
+): Promise<Response> {
+  const url = new URL(request.url);
+  const validation = await validateAuthorizeRequest(
+    {
+      clientId: url.searchParams.get("client_id") ?? "",
+      redirectUri: url.searchParams.get("redirect_uri") ?? "",
+      codeChallenge: url.searchParams.get("code_challenge") ?? "",
+      state: url.searchParams.get("state") ?? "",
+    },
+    url.searchParams.get("response_type") ?? "",
+    url.searchParams.get("code_challenge_method") ?? "",
+    db,
+  );
+  if ("error" in validation) {
+    return htmlResponse(renderErrorPage(validation.error), 400);
+  }
+  return htmlResponse(renderAuthorizePage(validation.clientName, validation.params));
+}
+
+export async function handleAuthorizePost(
+  request: Request,
+  db: D1Database,
+  nowMs = Date.now(),
+): Promise<Response> {
+  const form = await request.formData();
+  const params: AuthorizeParams = {
+    clientId: String(form.get("client_id") ?? ""),
+    redirectUri: String(form.get("redirect_uri") ?? ""),
+    codeChallenge: String(form.get("code_challenge") ?? ""),
+    state: String(form.get("state") ?? ""),
+  };
+
+  const validation = await validateAuthorizeRequest(params, "code", "S256", db);
+  if ("error" in validation) {
+    return htmlResponse(renderErrorPage(validation.error), 400);
+  }
+
+  const rawCode = normalizePairingCode(String(form.get("pairing_code") ?? ""));
+  if (!/^\d{6}$/.test(rawCode)) {
+    return htmlResponse(
+      renderAuthorizePage(
+        validation.clientName,
+        params,
+        "Introduce el código de 6 dígitos que aparece en Grade.",
+      ),
+      400,
+    );
+  }
+
+  const codeHash = await sha256Hex(rawCode);
+  const pairing = await db
+    .prepare("SELECT channel_id, expires_at FROM pairing_codes WHERE code_hash = ?")
+    .bind(codeHash)
+    .first<{ channel_id: string; expires_at: number }>();
+
+  if (!pairing || pairing.expires_at <= nowMs) {
+    return htmlResponse(
+      renderAuthorizePage(
+        validation.clientName,
+        params,
+        "Código incorrecto o caducado. Genera uno nuevo en Grade → Cuenta → Conectar con IA.",
+      ),
+      400,
+    );
+  }
+
+  // Consume pairing code atomically so it can only ever be redeemed once.
+  const consumed = await db
+    .prepare("DELETE FROM pairing_codes WHERE code_hash = ?")
+    .bind(codeHash)
+    .run();
+  if ((consumed.meta.changes ?? 0) !== 1) {
+    return htmlResponse(
+      renderAuthorizePage(
+        validation.clientName,
+        params,
+        "Este código ya ha sido usado. Genera uno nuevo en Grade.",
+      ),
+      400,
+    );
+  }
+
+  const authCode = randomToken("grc_", 32);
+  const authCodeHash = await sha256Hex(authCode);
+  await db
+    .prepare(
+      "INSERT INTO oauth_codes (code_hash, channel_id, client_id, client_name, redirect_uri, code_challenge, expires_at, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+    )
+    .bind(
+      authCodeHash,
+      pairing.channel_id,
+      params.clientId,
+      validation.clientName,
+      params.redirectUri,
+      params.codeChallenge,
+      nowMs + AUTH_CODE_TTL_MS,
+      nowMs,
+    )
+    .run();
+
+  const redirect = new URL(params.redirectUri);
+  redirect.searchParams.set("code", authCode);
+  if (params.state) redirect.searchParams.set("state", params.state);
+
+  return new Response(null, {
+    status: 302,
+    headers: {
+      Location: redirect.toString(),
+      "Cache-Control": "no-store",
+    },
+  });
+}
+
+export async function handleToken(
+  request: Request,
+  db: D1Database,
+  nowMs = Date.now(),
+): Promise<Response> {
+  const params = await parseTokenBody(request);
+  if (!params) {
+    return jsonResponse({ error: "invalid_request" }, 400);
+  }
+
+  if (params.grant_type !== "authorization_code") {
+    return jsonResponse({ error: "unsupported_grant_type" }, 400);
+  }
+
+  const code = params.code ?? "";
+  const redirectUri = params.redirect_uri ?? "";
+  const clientId = params.client_id ?? "";
+  const codeVerifier = params.code_verifier ?? "";
+
+  if (!code || !redirectUri || !clientId || !codeVerifier) {
+    return jsonResponse({ error: "invalid_request", error_description: "Missing required parameters" }, 400);
+  }
+
+  const codeHash = await sha256Hex(code);
+  const row = await db
+    .prepare(
+      "SELECT channel_id, client_id, client_name, redirect_uri, code_challenge, expires_at FROM oauth_codes WHERE code_hash = ?",
+    )
+    .bind(codeHash)
+    .first<{
+      channel_id: string;
+      client_id: string;
+      client_name: string;
+      redirect_uri: string;
+      code_challenge: string;
+      expires_at: number;
+    }>();
+
+  if (!row || row.expires_at <= nowMs) {
+    return jsonResponse({ error: "invalid_grant" }, 400);
+  }
+
+  // Consume authorization code immediately (single-use per OAuth 2.1).
+  const consumed = await db
+    .prepare("DELETE FROM oauth_codes WHERE code_hash = ?")
+    .bind(codeHash)
+    .run();
+  if ((consumed.meta.changes ?? 0) !== 1) {
+    return jsonResponse({ error: "invalid_grant" }, 400);
+  }
+
+  if (row.client_id !== clientId || row.redirect_uri !== redirectUri) {
+    return jsonResponse({ error: "invalid_grant" }, 400);
+  }
+
+  const computedChallenge = await sha256Base64Url(codeVerifier);
+  if (!timingSafeEqual(computedChallenge, row.code_challenge)) {
+    return jsonResponse({ error: "invalid_grant", error_description: "PKCE verification failed" }, 400);
+  }
+
+  const tokenId = randomUUID();
+  const accessToken = randomToken("grt_", 32);
+  const tokenHash = await sha256Hex(accessToken);
+
+  await db
+    .prepare(
+      "INSERT INTO oauth_tokens (id, token_hash, channel_id, client_id, name, kind, created_at, last_used_at) VALUES (?, ?, ?, ?, ?, 'oauth', ?, NULL)",
+    )
+    .bind(tokenId, tokenHash, row.channel_id, row.client_id, row.client_name, nowMs)
+    .run();
+
+  return jsonResponse({
+    access_token: accessToken,
+    token_type: "Bearer",
+    scope: "read",
+  });
+}
+
+async function validateAuthorizeRequest(
+  params: AuthorizeParams,
+  responseType: string,
+  challengeMethod: string,
+  db: D1Database,
+): Promise<{ clientName: string; params: AuthorizeParams } | { error: string }> {
+  if (responseType !== "code") {
+    return { error: "Tipo de respuesta no soportado (se esperaba response_type=code)." };
+  }
+  if (challengeMethod !== "S256" || !params.codeChallenge) {
+    return { error: "Se requiere PKCE con code_challenge_method=S256." };
+  }
+  if (!params.clientId || !params.redirectUri) {
+    return { error: "Faltan client_id o redirect_uri." };
+  }
+
+  const client = await db
+    .prepare("SELECT client_name, redirect_uris FROM oauth_clients WHERE client_id = ?")
+    .bind(params.clientId)
+    .first<{ client_name: string; redirect_uris: string }>();
+  if (!client) {
+    return { error: "Cliente OAuth no registrado." };
+  }
+
+  const uris = JSON.parse(client.redirect_uris) as string[];
+  if (!uris.includes(params.redirectUri)) {
+    return { error: "La redirect_uri no coincide con las registradas por el cliente." };
+  }
+
+  return { clientName: client.client_name, params };
+}
+
+async function parseTokenBody(request: Request): Promise<Record<string, string> | null> {
+  const contentType = (request.headers.get("Content-Type") ?? "").toLowerCase();
+  if (contentType.includes("application/json")) {
+    try {
+      const obj = (await request.json()) as Record<string, unknown>;
+      const out: Record<string, string> = {};
+      for (const [k, v] of Object.entries(obj)) {
+        if (typeof v === "string") out[k] = v;
+      }
+      return out;
+    } catch {
+      return null;
+    }
+  }
+  const text = await request.text();
+  const sp = new URLSearchParams(text);
+  const out: Record<string, string> = {};
+  for (const [k, v] of sp.entries()) out[k] = v;
+  return out;
+}
+
+function isAllowedRedirectUri(uri: string): boolean {
+  let parsed: URL;
+  try {
+    parsed = new URL(uri);
+  } catch {
+    return false;
+  }
+  if (parsed.protocol === "https:") return true;
+  if (
+    parsed.protocol === "http:" &&
+    (parsed.hostname === "localhost" || parsed.hostname === "127.0.0.1" || parsed.hostname === "[::1]")
+  ) {
+    return true;
+  }
+  // Native/desktop clients sometimes register custom schemes (e.g. cursor://, claude://).
+  if (/^[a-z][a-z0-9+.-]*:$/.test(parsed.protocol) && parsed.protocol !== "javascript:" && parsed.protocol !== "data:") {
+    return true;
+  }
+  return false;
+}
+
+function htmlResponse(html: string, status = 200): Response {
+  return new Response(html, {
+    status,
+    headers: {
+      "Content-Type": "text/html; charset=utf-8",
+      "Cache-Control": "no-store",
+      "X-Frame-Options": "DENY",
+      "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'",
+    },
+  });
+}
+
+function escapeHtml(text: string): string {
+  return text
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
+}
+
+function renderAuthorizePage(
+  clientName: string,
+  params: AuthorizeParams,
+  error?: string,
+): string {
+  const safeClient = escapeHtml(clientName);
+  const errorBanner = error
+    ? `<p class="error" role="alert">${escapeHtml(error)}</p>`
+    : "";
+  return `<!doctype html>
+<html lang="es">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Conectar con Grade</title>
+  <style>
+    :root { color-scheme: light dark; }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0; min-height: 100vh; display: grid; place-items: center; padding: 24px;
+      font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", system-ui, sans-serif;
+      background: #f5f5f7; color: #1d1d1f;
+    }
+    @media (prefers-color-scheme: dark) {
+      body { background: #0b0b0c; color: #f5f5f7; }
+      .card { background: #1c1c1e; border-color: #2c2c2e; }
+      input { background: #2c2c2e; border-color: #3a3a3c; color: #f5f5f7; }
+      .muted { color: #98989d; }
+    }
+    .card {
+      width: 100%; max-width: 400px; padding: 28px; border-radius: 20px;
+      background: #fff; border: 1px solid #e5e5ea;
+      box-shadow: 0 12px 32px rgba(0,0,0,0.06);
+    }
+    h1 { margin: 0 0 8px; font-size: 22px; font-weight: 600; letter-spacing: -0.02em; }
+    p { margin: 0 0 16px; line-height: 1.45; font-size: 15px; }
+    .muted { color: #6e6e73; font-size: 14px; }
+    label { display: block; font-size: 13px; font-weight: 600; margin-bottom: 8px; }
+    input[type="text"] {
+      width: 100%; padding: 14px 16px; font-size: 24px; letter-spacing: 0.2em;
+      text-align: center; font-variant-numeric: tabular-nums;
+      border-radius: 12px; border: 1px solid #d2d2d7; outline: none;
+    }
+    input[type="text"]:focus { border-color: #007aff; box-shadow: 0 0 0 3px rgba(0,122,255,0.2); }
+    button {
+      width: 100%; margin-top: 16px; padding: 13px 16px; border: 0; border-radius: 12px;
+      background: #007aff; color: #fff; font-size: 16px; font-weight: 600; cursor: pointer;
+    }
+    button:hover { background: #0066d6; }
+    .error {
+      padding: 10px 12px; border-radius: 10px; font-size: 14px;
+      background: rgba(255,59,48,0.12); color: #d70015;
+    }
+  </style>
+</head>
+<body>
+  <main class="card">
+    <h1>Conectar con Grade</h1>
+    <p><strong>${safeClient}</strong> pide acceso de <strong>solo lectura</strong> a tus asignaturas, notas, fechas y horario.</p>
+    <p class="muted">Abre Grade → Cuenta → Conectar con IA → Vincular IA e introduce el código de 6 dígitos.</p>
+    ${errorBanner}
+    <form method="POST" action="/oauth/authorize">
+      <input type="hidden" name="client_id" value="${escapeHtml(params.clientId)}" />
+      <input type="hidden" name="redirect_uri" value="${escapeHtml(params.redirectUri)}" />
+      <input type="hidden" name="code_challenge" value="${escapeHtml(params.codeChallenge)}" />
+      <input type="hidden" name="state" value="${escapeHtml(params.state)}" />
+      <label for="pairing_code">Código de vinculación</label>
+      <input id="pairing_code" name="pairing_code" type="text" inputmode="numeric" autocomplete="one-time-code" placeholder="000-000" maxlength="9" autofocus required />
+      <button type="submit">Autorizar solo lectura</button>
+    </form>
+  </main>
+</body>
+</html>`;
+}
+
+function renderErrorPage(message: string): string {
+  return `<!doctype html>
+<html lang="es">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Error · Grade</title>
+  <style>
+    body { font-family: -apple-system, BlinkMacSystemFont, system-ui, sans-serif; padding: 32px; max-width: 480px; margin: 0 auto; }
+  </style>
+</head>
+<body>
+  <h1>No se puede autorizar</h1>
+  <p>${escapeHtml(message)}</p>
+</body>
+</html>`;
+}

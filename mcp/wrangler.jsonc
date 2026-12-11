@@ -1,0 +1,18 @@
+// mcp.grade.migueltaibo.com: remote MCP server and snapshot sync worker for Grade.
+// Create the D1 database once (`npx wrangler d1 create grade-mcp`), put its database_id below,
+// apply `schema.sql` (`npm run db:migrate:remote`), and deploy (`npm run deploy`).
+{
+  "$schema": "https://unpkg.com/wrangler@4/config-schema.json",
+  "name": "grade-mcp",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-11-01",
+  "routes": [{ "pattern": "mcp.grade.migueltaibo.com", "custom_domain": true }],
+  "workers_dev": false,
+  "d1_databases": [
+    {
+      "binding": "DB",
+      "database_name": "grade-mcp",
+      "database_id": "00000000-0000-0000-0000-000000000000"
+    }
+  ]
+}

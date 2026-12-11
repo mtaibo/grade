@@ -1,4 +1,4 @@
-.PHONY: build test generate open clean device mac testflight web
+.PHONY: build test generate open clean device mac testflight web mcp mcp-test
 
 build:
 	swift build
@@ -79,3 +79,10 @@ testflight: generate
 # This serves it locally the same way, at http://localhost:8787.
 web:
 	cd web && npx wrangler dev
+
+# The remote MCP worker at mcp.grade.migueltaibo.com, served locally with Wrangler.
+mcp:
+	cd mcp && npx wrangler dev
+
+mcp-test:
+	cd mcp && npm test

@@ -1,0 +1,171 @@
+export interface D1PreparedStatement {
+  bind(...values: unknown[]): D1PreparedStatement;
+  first<T = Record<string, unknown>>(column?: string): Promise<T | null>;
+  all<T = Record<string, unknown>>(): Promise<{ results: T[] }>;
+  run(): Promise<{ success: boolean; meta: { changes?: number } }>;
+}
+
+export interface D1Database {
+  prepare(query: string): D1PreparedStatement;
+}
+
+export interface Env {
+  DB: D1Database;
+}
+
+// Mirrors `App/Sources/Model/AISnapshot.swift`.
+export interface AISnapshot {
+  version: number;
+  generatedAt: string;
+  hasStudy: boolean;
+  study: StudyInfo;
+  record: RecordInfo;
+  courses: CourseSummary[];
+  dates: DateItem[];
+  archives: ArchiveSummary[];
+}
+
+export interface StudyInfo {
+  name: string;
+  institution: string;
+  studyType: string;
+  years: number;
+  termsPerYear: number;
+  termName: string;
+  yearName: string;
+  usesCredits: boolean;
+}
+
+export interface RecordInfo {
+  average?: number | null;
+  passedCredits: number;
+  totalCredits: number;
+  completedCount: number;
+  passedCount: number;
+  totalCount: number;
+  usesCredits: boolean;
+  byYear: YearRecord[];
+}
+
+export interface YearRecord {
+  year: number;
+  label: string;
+  average?: number | null;
+  passedCredits: number;
+  totalCredits: number;
+  completedCount: number;
+  passedCount: number;
+  totalCount: number;
+}
+
+export interface CourseSummary {
+  year: number;
+  label: string;
+  subjects: SubjectItem[];
+}
+
+export interface SubjectItem {
+  id: string;
+  name: string;
+  year: number;
+  yearLabel: string;
+  term?: number | null;
+  relativeTerm?: number | null;
+  termLabel: string;
+  ectsCredits: number;
+  isPerTerm: boolean;
+  isSingleGrade: boolean;
+  isUndecided: boolean;
+  rounding: string;
+  hasHonors: boolean;
+  annotations: string;
+  activeSession: "ordinary" | "extraordinary";
+  ordinary: SittingInfo;
+  extraordinary?: SittingInfo | null;
+}
+
+export interface SittingInfo {
+  session: "ordinary" | "extraordinary";
+  label: string;
+  examDate?: string | null;
+  examEndDate?: string | null;
+  isNotPresented: boolean;
+  worst: number;
+  best: number;
+  threshold: number;
+  status: "guaranteed" | "possible" | "impossible";
+  neededAverage?: number | null;
+  enteredCount: number;
+  leafCount: number;
+  isComplete: boolean;
+  verdict: string;
+  evaluation: EvaluationNode;
+}
+
+export interface EnteredGrade {
+  value: number;
+  outOf: number;
+  normalized: number;
+  letter?: string | null;
+  carriedOver: boolean;
+  locked: boolean;
+}
+
+export interface EvaluationNode {
+  kind: "grade" | "group" | "alternatives" | "bonus" | "requirement" | "formula";
+  name: string;
+  weight?: number | null;
+  absorbedBy?: string | null;
+  variable?: string | null;
+  combination?: string | null;
+  scaleMax?: number | null;
+  isFinalExam?: boolean | null;
+  category?: string | null;
+  date?: string | null;
+  endDate?: string | null;
+  grade?: EnteredGrade | null;
+  minimum?: string | null;
+  recovery?: string | null;
+  expression?: string | null;
+  description?: string | null;
+  pickBest?: boolean | null;
+  selectedBranch?: number | null;
+  parentCap?: number | null;
+  children?: EvaluationNode[] | null;
+}
+
+export interface DateItem {
+  id: string;
+  subjectID: string;
+  subjectName: string;
+  year: number;
+  termLabel: string;
+  title: string;
+  date: string;
+  endDate?: string | null;
+  kind: "exam" | "quiz" | "work" | "other";
+  isGraded: boolean;
+}
+
+export interface ArchiveSummary {
+  id: string;
+  name: string;
+  institution: string;
+  studyType: string;
+  archivedAt: string;
+  average?: number | null;
+  passedCredits: number;
+  totalCredits: number;
+  subjectCount: number;
+  subjects: ArchivedSubject[];
+}
+
+export interface ArchivedSubject {
+  name: string;
+  year: number;
+  ectsCredits: number;
+  grade?: number | null;
+  status: string;
+  hasHonors: boolean;
+  isNotPresented: boolean;
+}

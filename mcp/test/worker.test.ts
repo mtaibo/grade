@@ -1,0 +1,657 @@
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import { DatabaseSync } from "node:sqlite";
+import { describe, it } from "node:test";
+
+import { sha256Base64Url } from "../src/crypto.ts";
+import { handleRequest } from "../src/index.ts";
+import type { AISnapshot, D1Database, D1PreparedStatement, Env } from "../src/types.ts";
+
+const SCHEMA_SQL = readFileSync(new URL("../schema.sql", import.meta.url), "utf8");
+const ORIGIN = "https://mcp.grade.migueltaibo.com";
+
+function createTestEnv(): Env {
+  const sqlite = new DatabaseSync(":memory:");
+  sqlite.exec(SCHEMA_SQL);
+
+  const db: D1Database = {
+    prepare(query: string): D1PreparedStatement {
+      let bound: unknown[] = [];
+      const stmt: D1PreparedStatement = {
+        bind(...values: unknown[]) {
+          bound = values.map((v) => (v === undefined ? null : v));
+          return stmt;
+        },
+        async first<T = Record<string, unknown>>(column?: string): Promise<T | null> {
+          const row = sqlite.prepare(query).get(...(bound as never[])) as
+            | Record<string, unknown>
+            | undefined;
+          if (!row) return null;
+          if (column) return (row[column] as T) ?? null;
+          return row as T;
+        },
+        async all<T = Record<string, unknown>>(): Promise<{ results: T[] }> {
+          const rows = sqlite.prepare(query).all(...(bound as never[])) as T[];
+          return { results: rows };
+        },
+        async run(): Promise<{ success: boolean; meta: { changes?: number } }> {
+          const info = sqlite.prepare(query).run(...(bound as never[]));
+          return { success: true, meta: { changes: Number(info.changes) } };
+        },
+      };
+      return stmt;
+    },
+  };
+
+  return { DB: db };
+}
+
+function sampleSnapshot(): AISnapshot {
+  return {
+    version: 1,
+    generatedAt: "2026-12-11T20:00:00Z",
+    hasStudy: true,
+    study: {
+      name: "Ingeniería Informática",
+      institution: "UDC",
+      studyType: "Universidad",
+      years: 4,
+      termsPerYear: 2,
+      termName: "Cuatrimestre",
+      yearName: "Año",
+      usesCredits: true,
+    },
+    record: {
+      average: 7.45,
+      passedCredits: 6,
+      totalCredits: 12,
+      completedCount: 1,
+      passedCount: 1,
+      totalCount: 2,
+      usesCredits: true,
+      byYear: [
+        {
+          year: 1,
+          label: "1º Año",
+          average: 7.45,
+          passedCredits: 6,
+          totalCredits: 6,
+          completedCount: 1,
+          passedCount: 1,
+          totalCount: 1,
+        },
+        {
+          year: 2,
+          label: "2º Año",
+          average: null,
+          passedCredits: 0,
+          totalCredits: 6,
+          completedCount: 0,
+          passedCount: 0,
+          totalCount: 1,
+        },
+      ],
+    },
+    courses: [
+      {
+        year: 1,
+        label: "1º Año",
+        subjects: [
+          {
+            id: "11111111-1111-1111-1111-111111111111",
+            name: "Estructura de Computadores",
+            year: 1,
+            yearLabel: "1º Año",
+            term: 2,
+            relativeTerm: 2,
+            termLabel: "2º Cuatrimestre",
+            ectsCredits: 6,
+            isPerTerm: false,
+            isSingleGrade: false,
+            isUndecided: false,
+            rounding: "Sin redondear",
+            hasHonors: false,
+            annotations: "",
+            activeSession: "ordinary",
+            ordinary: {
+              session: "ordinary",
+              label: "Ordinaria",
+              isNotPresented: false,
+              worst: 7.45,
+              best: 7.45,
+              threshold: 5,
+              status: "guaranteed",
+              neededAverage: null,
+              enteredCount: 2,
+              leafCount: 2,
+              isComplete: true,
+              verdict: "Aprobada",
+              evaluation: {
+                kind: "group",
+                name: "Nota final",
+                combination: "weightedAverage",
+                children: [
+                  {
+                    kind: "grade",
+                    name: "Prácticas",
+                    weight: 0.4,
+                    scaleMax: 10,
+                    grade: { value: 8, outOf: 10, normalized: 8, carriedOver: false, locked: false },
+                  },
+                  {
+                    kind: "grade",
+                    name: "Examen",
+                    weight: 0.6,
+                    scaleMax: 10,
+                    isFinalExam: true,
+                    grade: { value: 7.08, outOf: 10, normalized: 7.08, carriedOver: false, locked: false },
+                  },
+                ],
+              },
+            },
+            extraordinary: null,
+          },
+        ],
+      },
+      {
+        year: 2,
+        label: "2º Año",
+        subjects: [
+          {
+            id: "22222222-2222-2222-2222-222222222222",
+            name: "Estadística",
+            year: 2,
+            yearLabel: "2º Año",
+            term: 3,
+            relativeTerm: 1,
+            termLabel: "1º Cuatrimestre",
+            ectsCredits: 6,
+            isPerTerm: false,
+            isSingleGrade: false,
+            isUndecided: false,
+            rounding: "Sin redondear",
+            hasHonors: false,
+            annotations: "Traer calculadora",
+            activeSession: "ordinary",
+            ordinary: {
+              session: "ordinary",
+              label: "Ordinaria",
+              examDate: "2027-01-14T09:00:00Z",
+              isNotPresented: false,
+              worst: 3.1,
+              best: 9.5,
+              threshold: 5,
+              status: "possible",
+              neededAverage: 2.97,
+              enteredCount: 2,
+              leafCount: 3,
+              isComplete: false,
+              verdict: "Necesitas un 3.0 de media",
+              evaluation: {
+                kind: "formula",
+                name: "Nota final",
+                expression: "P + C + 0,1 × (8 − C) × F",
+                children: [
+                  {
+                    kind: "grade",
+                    name: "Prácticas de laboratorio",
+                    variable: "P",
+                    scaleMax: 2,
+                    grade: { value: 1.5, outOf: 2, normalized: 1.5, carriedOver: false, locked: false },
+                    recovery: "No recuperable (se mantiene la nota de ordinaria)",
+                  },
+                  {
+                    kind: "grade",
+                    name: "Controles",
+                    variable: "C",
+                    scaleMax: 2,
+                    grade: { value: 1.6, outOf: 2, normalized: 1.6, carriedOver: false, locked: false },
+                  },
+                  {
+                    kind: "grade",
+                    name: "Examen final",
+                    variable: "F",
+                    scaleMax: 10,
+                    isFinalExam: true,
+                  },
+                ],
+              },
+            },
+            extraordinary: null,
+          },
+        ],
+      },
+    ],
+    dates: [
+      {
+        id: "22222222-2222-2222-2222-222222222222/grade.p3",
+        subjectID: "22222222-2222-2222-2222-222222222222",
+        subjectName: "Estadística",
+        year: 2,
+        termLabel: "1º Cuatrimestre",
+        title: "Entrega Práctica 3",
+        date: "2026-12-15T22:59:00Z",
+        kind: "work",
+        isGraded: false,
+      },
+      {
+        id: "22222222-2222-2222-2222-222222222222/exam.ordinary",
+        subjectID: "22222222-2222-2222-2222-222222222222",
+        subjectName: "Estadística",
+        year: 2,
+        termLabel: "1º Cuatrimestre",
+        title: "Examen final · Ordinaria",
+        date: "2027-01-14T09:00:00Z",
+        kind: "exam",
+        isGraded: false,
+      },
+    ],
+    archives: [],
+  };
+}
+
+async function req(
+  env: Env,
+  path: string,
+  init: RequestInit = {},
+  now = new Date("2026-12-11T21:00:00Z"),
+): Promise<Response> {
+  return handleRequest(new Request(`${ORIGIN}${path}`, init), env, now);
+}
+
+describe("grade-mcp worker", () => {
+  it("runs full OAuth 2.1 PKCE pairing flow and serves MCP tools", async () => {
+    const env = createTestEnv();
+    const now = new Date("2026-12-11T21:00:00Z");
+
+    // 1. Unauthenticated MCP returns 401 with RFC 9728 WWW-Authenticate header.
+    const unauth = await req(env, "/mcp", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize" }),
+    }, now);
+    assert.equal(unauth.status, 401);
+    assert.match(
+      unauth.headers.get("WWW-Authenticate") ?? "",
+      /resource_metadata="https:\/\/mcp\.grade\.migueltaibo\.com\/\.well-known\/oauth-protected-resource"/,
+    );
+
+    // 2. Discovery metadata endpoints.
+    const prm = await (await req(env, "/.well-known/oauth-protected-resource", {}, now)).json() as Record<string, unknown>;
+    assert.equal(prm.resource, `${ORIGIN}/mcp`);
+    const asm = await (await req(env, "/.well-known/oauth-authorization-server", {}, now)).json() as Record<string, unknown>;
+    assert.equal(asm.authorization_endpoint, `${ORIGIN}/oauth/authorize`);
+    assert.equal(asm.token_endpoint, `${ORIGIN}/oauth/token`);
+
+    // 3. Create channel and upload snapshot from Grade.
+    const channelRes = await req(env, "/api/channels", { method: "POST" }, now);
+    assert.equal(channelRes.status, 201);
+    const { writeToken } = (await channelRes.json()) as { channelId: string; writeToken: string };
+    assert.ok(writeToken.startsWith("grw_"));
+
+    const putRes = await req(
+      env,
+      "/api/snapshot",
+      {
+        method: "PUT",
+        headers: {
+          Authorization: `Bearer ${writeToken}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify(sampleSnapshot()),
+      },
+      now,
+    );
+    assert.equal(putRes.status, 200);
+
+    // 4. Dynamic Client Registration.
+    const dcrRes = await req(
+      env,
+      "/oauth/register",
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          client_name: "Claude",
+          redirect_uris: ["https://claude.ai/api/mcp/auth_callback"],
+        }),
+      },
+      now,
+    );
+    assert.equal(dcrRes.status, 201);
+    const { client_id: clientId } = (await dcrRes.json()) as { client_id: string };
+
+    // 5. PKCE challenge + authorize GET renders form.
+    const verifier = "verifier-secret-string-for-pkce-s256-check-123456";
+    const challenge = await sha256Base64Url(verifier);
+    const authUrl =
+      `/oauth/authorize?response_type=code&client_id=${encodeURIComponent(clientId)}` +
+      `&redirect_uri=${encodeURIComponent("https://claude.ai/api/mcp/auth_callback")}` +
+      `&code_challenge=${encodeURIComponent(challenge)}&code_challenge_method=S256&state=xyz`;
+    const getAuth = await req(env, authUrl, {}, now);
+    assert.equal(getAuth.status, 200);
+    const html = await getAuth.text();
+    assert.match(html, /Claude/);
+    assert.match(html, /solo lectura/i);
+
+    // 6. Grade generates a 6-digit pairing code; user submits it with hyphen.
+    const pairRes = await req(
+      env,
+      "/api/pair",
+      { method: "POST", headers: { Authorization: `Bearer ${writeToken}` } },
+      now,
+    );
+    assert.equal(pairRes.status, 201);
+    const { formattedCode } = (await pairRes.json()) as { code: string; formattedCode: string };
+
+    const form = new FormData();
+    form.set("client_id", clientId);
+    form.set("redirect_uri", "https://claude.ai/api/mcp/auth_callback");
+    form.set("code_challenge", challenge);
+    form.set("state", "xyz");
+    form.set("pairing_code", formattedCode);
+
+    const postAuth = await req(env, "/oauth/authorize", { method: "POST", body: form }, now);
+    assert.equal(postAuth.status, 302);
+    const location = new URL(postAuth.headers.get("Location")!);
+    assert.equal(location.searchParams.get("state"), "xyz");
+    const authCode = location.searchParams.get("code")!;
+    assert.ok(authCode.startsWith("grc_"));
+
+    // Pairing code is single-use.
+    const replayPair = await req(env, "/oauth/authorize", { method: "POST", body: form }, now);
+    assert.equal(replayPair.status, 400);
+
+    // 7. Wrong PKCE verifier fails and consumes the auth code (Wait: test fresh code after wrong verifier).
+    const tokenRes = await req(
+      env,
+      "/oauth/token",
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/x-www-form-urlencoded" },
+        body: new URLSearchParams({
+          grant_type: "authorization_code",
+          code: authCode,
+          redirect_uri: "https://claude.ai/api/mcp/auth_callback",
+          client_id: clientId,
+          code_verifier: verifier,
+        }),
+      },
+      now,
+    );
+    assert.equal(tokenRes.status, 200);
+    const { access_token: accessToken } = (await tokenRes.json()) as { access_token: string };
+    assert.ok(accessToken.startsWith("grt_"));
+
+    // Reusing the auth code fails.
+    const replayToken = await req(
+      env,
+      "/oauth/token",
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/x-www-form-urlencoded" },
+        body: new URLSearchParams({
+          grant_type: "authorization_code",
+          code: authCode,
+          redirect_uri: "https://claude.ai/api/mcp/auth_callback",
+          client_id: clientId,
+          code_verifier: verifier,
+        }),
+      },
+      now,
+    );
+    assert.equal(replayToken.status, 400);
+
+    // 8. MCP initialize, tools/list, and every tool call.
+    const mcpCall = async (method: string, params?: Record<string, unknown>, id: number | undefined = 1) => {
+      const payload: Record<string, unknown> = { jsonrpc: "2.0", method };
+      if (id !== undefined) payload.id = id;
+      if (params) payload.params = params;
+      return req(
+        env,
+        "/mcp",
+        {
+          method: "POST",
+          headers: {
+            Authorization: `Bearer ${accessToken}`,
+            "Content-Type": "application/json",
+          },
+          body: JSON.stringify(payload),
+        },
+        now,
+      );
+    };
+
+    const init = await (await mcpCall("initialize", { protocolVersion: "2025-03-26" })).json() as {
+      result: { protocolVersion: string; serverInfo: { name: string } };
+    };
+    assert.equal(init.result.protocolVersion, "2025-03-26");
+    assert.equal(init.result.serverInfo.name, "grade-mcp");
+
+    const notif = await mcpCall("notifications/initialized", undefined, undefined);
+    assert.equal(notif.status, 202);
+
+    const listTools = await (await mcpCall("tools/list")).json() as {
+      result: { tools: Array<{ name: string }> };
+    };
+    assert.deepEqual(
+      listTools.result.tools.map((t) => t.name),
+      ["list_subjects", "get_subject", "upcoming_dates", "get_record"],
+    );
+
+    // list_subjects filtered by year
+    const subjectsResp = await (
+      await mcpCall("tools/call", { name: "list_subjects", arguments: { year: 2 } })
+    ).json() as { result: { content: Array<{ text: string }> } };
+    const subjectsData = JSON.parse(subjectsResp.result.content[0].text);
+    assert.equal(subjectsData.count, 1);
+    assert.equal(subjectsData.subjects[0].name, "Estadística");
+    assert.equal(subjectsData.subjects[0].neededAverage, 2.97);
+
+    // get_subject with accent-insensitive partial match
+    const subjResp = await (
+      await mcpCall("tools/call", { name: "get_subject", arguments: { subject: "estadistica" } })
+    ).json() as { result: { content: Array<{ text: string }> } };
+    const subjData = JSON.parse(subjResp.result.content[0].text);
+    assert.equal(subjData.name, "Estadística");
+    assert.equal(subjData.annotations, "Traer calculadora");
+    assert.equal(subjData.ordinary.evaluation.kind, "formula");
+
+    // upcoming_dates within 10 days only returns Dec 15 assignment, not Jan 14 exam
+    const datesResp = await (
+      await mcpCall("tools/call", { name: "upcoming_dates", arguments: { days: 10 } })
+    ).json() as { result: { content: Array<{ text: string }> } };
+    const datesData = JSON.parse(datesResp.result.content[0].text);
+    assert.equal(datesData.count, 1);
+    assert.equal(datesData.dates[0].title, "Entrega Práctica 3");
+
+    // get_record
+    const recResp = await (
+      await mcpCall("tools/call", { name: "get_record", arguments: {} })
+    ).json() as { result: { content: Array<{ text: string }> } };
+    const recData = JSON.parse(recResp.result.content[0].text);
+    assert.equal(recData.record.average, 7.45);
+    assert.equal(recData.completedSubjects.length, 1);
+  });
+
+  it("supports personal Bearer tokens, ETag snapshot reads, revocation, and channel deletion", async () => {
+    const env = createTestEnv();
+    const now = new Date("2026-12-11T21:00:00Z");
+
+    const { writeToken } = (await (await req(env, "/api/channels", { method: "POST" }, now)).json()) as {
+      writeToken: string;
+    };
+    await req(
+      env,
+      "/api/snapshot",
+      {
+        method: "PUT",
+        headers: { Authorization: `Bearer ${writeToken}`, "Content-Type": "application/json" },
+        body: JSON.stringify(sampleSnapshot()),
+      },
+      now,
+    );
+
+    // Create personal token (e.g. for TPCloud Brain).
+    const createRes = await req(
+      env,
+      "/api/tokens",
+      {
+        method: "POST",
+        headers: { Authorization: `Bearer ${writeToken}`, "Content-Type": "application/json" },
+        body: JSON.stringify({ name: "TPCloud Brain" }),
+      },
+      now,
+    );
+    assert.equal(createRes.status, 201);
+    const { id: tokenId, token: personalToken } = (await createRes.json()) as {
+      id: string;
+      token: string;
+    };
+    assert.ok(personalToken.startsWith("grt_"));
+
+    // Read snapshot with personal token + ETag 304 support.
+    const snapRes = await req(
+      env,
+      "/api/snapshot",
+      { headers: { Authorization: `Bearer ${personalToken}` } },
+      now,
+    );
+    assert.equal(snapRes.status, 200);
+    const etag = snapRes.headers.get("ETag")!;
+    assert.ok(etag);
+    const notModified = await req(
+      env,
+      "/api/snapshot",
+      { headers: { Authorization: `Bearer ${personalToken}`, "If-None-Match": etag } },
+      now,
+    );
+    assert.equal(notModified.status, 304);
+
+    // Token list shows the personal token with lastUsedAt populated and never exposes the raw token.
+    const listRes = await (
+      await req(env, "/api/tokens", { headers: { Authorization: `Bearer ${writeToken}` } }, now)
+    ).json() as { tokens: Array<{ id: string; name: string; kind: string; lastUsedAt: number | null }> };
+    assert.equal(listRes.tokens.length, 1);
+    assert.equal(listRes.tokens[0].name, "TPCloud Brain");
+    assert.equal(listRes.tokens[0].kind, "personal");
+    assert.equal(listRes.tokens[0].lastUsedAt, now.getTime());
+
+    // Revoking token immediately blocks MCP and snapshot reads.
+    const revokeRes = await req(
+      env,
+      `/api/tokens/${tokenId}`,
+      { method: "DELETE", headers: { Authorization: `Bearer ${writeToken}` } },
+      now,
+    );
+    assert.equal(revokeRes.status, 200);
+    const afterRevoke = await req(
+      env,
+      "/api/snapshot",
+      { headers: { Authorization: `Bearer ${personalToken}` } },
+      now,
+    );
+    assert.equal(afterRevoke.status, 401);
+
+    // Create another token, then delete the whole channel — cascades everything.
+    const { token: token2 } = (await (
+      await req(
+        env,
+        "/api/tokens",
+        {
+          method: "POST",
+          headers: { Authorization: `Bearer ${writeToken}`, "Content-Type": "application/json" },
+          body: JSON.stringify({ name: "Claude Code" }),
+        },
+        now,
+      )
+    ).json()) as { token: string };
+
+    const delRes = await req(
+      env,
+      "/api/channel",
+      { method: "DELETE", headers: { Authorization: `Bearer ${writeToken}` } },
+      now,
+    );
+    assert.equal(delRes.status, 200);
+
+    const afterDelete = await req(
+      env,
+      "/mcp",
+      {
+        method: "POST",
+        headers: { Authorization: `Bearer ${token2}`, "Content-Type": "application/json" },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "ping" }),
+      },
+      now,
+    );
+    assert.equal(afterDelete.status, 401);
+  });
+
+  it("rejects expired pairing codes and bad PKCE verifiers", async () => {
+    const env = createTestEnv();
+    const t0 = new Date("2026-12-11T21:00:00Z");
+    const tExpired = new Date("2026-12-11T21:06:00Z"); // > 5 min later
+
+    const { writeToken } = (await (await req(env, "/api/channels", { method: "POST" }, t0)).json()) as {
+      writeToken: string;
+    };
+    const { client_id: clientId } = (await (
+      await req(
+        env,
+        "/oauth/register",
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ client_name: "Test", redirect_uris: ["http://localhost:8080/cb"] }),
+        },
+        t0,
+      )
+    ).json()) as { client_id: string };
+
+    const challenge = await sha256Base64Url("correct-verifier-123456");
+
+    // Expired pairing code rejected.
+    const { code: expiredCode } = (await (
+      await req(env, "/api/pair", { method: "POST", headers: { Authorization: `Bearer ${writeToken}` } }, t0)
+    ).json()) as { code: string };
+    const expiredForm = new FormData();
+    expiredForm.set("client_id", clientId);
+    expiredForm.set("redirect_uri", "http://localhost:8080/cb");
+    expiredForm.set("code_challenge", challenge);
+    expiredForm.set("pairing_code", expiredCode);
+    const expiredRes = await req(env, "/oauth/authorize", { method: "POST", body: expiredForm }, tExpired);
+    assert.equal(expiredRes.status, 400);
+
+    // Valid pairing code, but wrong PKCE verifier at /oauth/token.
+    const { code: freshCode } = (await (
+      await req(env, "/api/pair", { method: "POST", headers: { Authorization: `Bearer ${writeToken}` } }, t0)
+    ).json()) as { code: string };
+    const goodForm = new FormData();
+    goodForm.set("client_id", clientId);
+    goodForm.set("redirect_uri", "http://localhost:8080/cb");
+    goodForm.set("code_challenge", challenge);
+    goodForm.set("pairing_code", freshCode);
+    const authRes = await req(env, "/oauth/authorize", { method: "POST", body: goodForm }, t0);
+    assert.equal(authRes.status, 302);
+    const authCode = new URL(authRes.headers.get("Location")!).searchParams.get("code")!;
+
+    const badPkce = await req(
+      env,
+      "/oauth/token",
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/x-www-form-urlencoded" },
+        body: new URLSearchParams({
+          grant_type: "authorization_code",
+          code: authCode,
+          redirect_uri: "http://localhost:8080/cb",
+          client_id: clientId,
+          code_verifier: "wrong-verifier",
+        }),
+      },
+      t0,
+    );
+    assert.equal(badPkce.status, 400);
+  });
+});
