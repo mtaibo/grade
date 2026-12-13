@@ -33,6 +33,39 @@ struct AIConnectView: View {
 
             if connection.isEnabled {
                 Section {
+                    Toggle(isOn: Binding(
+                        get: { connection.allowsChanges },
+                        set: { allows in Task { await connection.setAllowsChanges(allows) } }
+                    )) {
+                        Label("Permitir cambios", systemImage: "square.and.pencil")
+                    }
+                    ForEach(connection.changes.log.prefix(20)) { change in
+                        HStack(alignment: .firstTextBaseline) {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(change.summary)
+                                    .strikethrough(change.isUndone)
+                                    .foregroundStyle(change.isUndone ? .secondary : .primary)
+                                Text("\(change.clientName) · \(change.date.formatted(.relative(presentation: .named)))\(change.isUndone ? " · deshecho" : "")")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
+                            Spacer()
+                            if !change.isUndone {
+                                Button("Deshacer") { connection.changes.undo(change) }
+                                    .buttonStyle(.borderless)
+                                    .font(.callout)
+                            }
+                        }
+                    }
+                } header: {
+                    Text("Cambios de la IA")
+                } footer: {
+                    Text(connection.allowsChanges
+                         ? "La IA puede poner notas y fechas, cambiar las notas de una asignatura, añadir asignaturas y clases o cambiar una clase un día. Grade los aplica en cuanto se abre (al momento si ya lo está) y aquí puedes deshacer cada uno."
+                         : "La IA solo puede leer tus datos.")
+                }
+
+                Section {
                     copyRow(title: "Dirección del conector", value: AIConnection.mcpURL.absoluteString)
                     if let pairing {
                         TimelineView(.periodic(from: .now, by: 1)) { context in

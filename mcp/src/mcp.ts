@@ -1,4 +1,6 @@
+import type { AuthenticatedReader } from "./channels.ts";
 import { authenticateReader, jsonResponse, loadSnapshot } from "./channels.ts";
+import { callWriteTool, isWriteTool, WRITE_TOOL_DEFINITIONS } from "./operations.ts";
 import { callTool, TOOL_DEFINITIONS } from "./tools.ts";
 import type { D1Database } from "./types.ts";
 
@@ -59,21 +61,21 @@ export async function handleMcp(
     }
     const responses: JsonRpcResponse[] = [];
     for (const item of body) {
-      const res = await dispatchOne(item as JsonRpcRequest, reader.channelId, db, now);
+      const res = await dispatchOne(item as JsonRpcRequest, reader, db, now);
       if (res) responses.push(res);
     }
     if (responses.length === 0) return new Response(null, { status: 202 });
     return jsonResponse(responses, 200);
   }
 
-  const res = await dispatchOne(body as JsonRpcRequest, reader.channelId, db, now);
+  const res = await dispatchOne(body as JsonRpcRequest, reader, db, now);
   if (!res) return new Response(null, { status: 202 });
   return jsonResponse(res, 200);
 }
 
 async function dispatchOne(
   msg: JsonRpcRequest,
-  channelId: string,
+  reader: AuthenticatedReader,
   db: D1Database,
   now: Date,
 ): Promise<JsonRpcResponse | null> {
@@ -96,7 +98,7 @@ async function dispatchOne(
           capabilities: { tools: {} },
           serverInfo: { name: "grade-mcp", version: "1.0.0" },
           instructions:
-            "Read-only access to the user's Grade academic tracker (subjects, precomputed grades, needed exam scores, deadlines, class schedule, and record).",
+            "The user's Grade academic tracker: subjects, how each is graded, grades, what's needed to pass, dates, class timetable and record (read tools), and changes to them (set_grade, set_date, set_notes, add_subject, add_class, change_class, remove_class). Changes are queued and applied by the Grade app the next time it runs, within seconds if it's open; the user can undo them there. Check them with list_changes.",
         },
       };
     }
@@ -111,7 +113,7 @@ async function dispatchOne(
     case "tools/list":
       return isNotification
         ? null
-        : { jsonrpc: "2.0", id, result: { tools: TOOL_DEFINITIONS } };
+        : { jsonrpc: "2.0", id, result: { tools: [...TOOL_DEFINITIONS, ...WRITE_TOOL_DEFINITIONS] } };
 
     case "tools/call": {
       const toolName = typeof msg.params?.name === "string" ? msg.params.name : "";
@@ -123,7 +125,7 @@ async function dispatchOne(
         return rpcError(id, -32602, "Missing tool name");
       }
 
-      const { snapshot } = await loadSnapshot(db, channelId);
+      const { snapshot } = await loadSnapshot(db, reader.channelId);
       if (!snapshot) {
         return {
           jsonrpc: "2.0",
@@ -140,7 +142,9 @@ async function dispatchOne(
         };
       }
 
-      const toolResult = callTool(toolName, args, snapshot, now);
+      const toolResult = isWriteTool(toolName)
+        ? await callWriteTool(toolName, args, snapshot, reader, db, now.getTime())
+        : callTool(toolName, args, snapshot, now);
       return { jsonrpc: "2.0", id, result: toolResult };
     }
 

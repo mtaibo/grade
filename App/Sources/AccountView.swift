@@ -127,7 +127,7 @@ struct AccountView: View {
                     } label: {
                         AccountRow(
                             title: "Calendario",
-                            detail: calendarFeed.isEnabled ? "Suscrito al calendario «Grade»" : "Tus fechas en Calendario, Google u Outlook",
+                            detail: calendarFeed.calendars.isEmpty ? "Tus fechas en Calendario, Google u Outlook" : calendarFeed.calendars.count == 1 ? "1 calendario para suscribirte" : "\(calendarFeed.calendars.count) calendarios para suscribirte",
                             symbol: "calendar.badge.plus"
                         )
                     }

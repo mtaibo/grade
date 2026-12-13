@@ -209,9 +209,13 @@ enum DailyRefresh {
         try? BGTaskScheduler.shared.submit(request)
     }
 
+    /// Set at launch: what an AI asked to change while the app was closed goes in here too.
+    @MainActor static var checkAIChanges: () async -> Void = {}
+
     @MainActor
     static func run() async {
         schedule()
+        await checkAIChanges()
         await AlertScheduler.shared.reschedule()
         WidgetPublisher.shared.publish()
         CalendarSync.shared.sync()

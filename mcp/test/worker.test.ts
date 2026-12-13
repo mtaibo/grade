@@ -475,7 +475,7 @@ describe("grade-mcp worker", () => {
     };
     assert.deepEqual(
       listTools.result.tools.map((t) => t.name),
-      ["list_subjects", "get_subject", "upcoming_dates", "get_schedule", "get_record"],
+      ["list_subjects", "get_subject", "upcoming_dates", "get_schedule", "get_record", "set_grade", "set_date", "set_notes", "add_subject", "add_class", "change_class", "remove_class", "list_changes"],
     );
 
     // list_subjects filtered by year
@@ -635,41 +635,117 @@ describe("grade-mcp worker", () => {
     assert.equal(afterDelete.status, 401);
   });
 
-  it("serves the subscribable calendar by its secret address and keeps it apart from the AI copy", async () => {
+  it("serves several subscribable calendars, each at its own address, apart from the AI copy", async () => {
     const env = createTestEnv();
     const created = await (await req(env, "/api/channels", { method: "POST" })).json() as { writeToken: string };
     const auth = { Authorization: `Bearer ${created.writeToken}` };
-    const ics = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nX-WR-CALNAME:Grade\r\nEND:VCALENDAR\r\n";
+    const ics = (name: string) => `BEGIN:VCALENDAR\r\nVERSION:2.0\r\nX-WR-CALNAME:${name}\r\nEND:VCALENDAR\r\n`;
 
-    // Writing needs the channel's token, and only takes a calendar.
-    assert.equal((await req(env, "/api/calendar", { method: "PUT", body: ics })).status, 401);
-    assert.equal((await req(env, "/api/calendar", { method: "PUT", headers: auth, body: "hola" })).status, 400);
-    assert.equal((await req(env, "/api/calendar", { method: "PUT", headers: auth, body: ics })).status, 200);
+    assert.equal((await req(env, "/api/calendars", { method: "POST" })).status, 401);
+    const all = await (await req(env, "/api/calendars", { method: "POST", headers: auth })).json() as { id: string; token: string };
+    const classes = await (await req(env, "/api/calendars", { method: "POST", headers: auth })).json() as { id: string; token: string };
+    assert.match(all.token, /^grc_/);
+    assert.notEqual(all.token, classes.token);
 
-    const { token } = await (await req(env, "/api/calendar/feed", { method: "POST", headers: auth })).json() as { token: string };
-    assert.match(token, /^grc_/);
-    const feed = await req(env, `/calendar/${token}.ics`);
+    // Empty until the app writes it; only a calendar is taken.
+    assert.equal((await req(env, `/calendar/${all.token}.ics`)).status, 404);
+    assert.equal((await req(env, `/api/calendars/${all.id}`, { method: "PUT", headers: auth, body: "hola" })).status, 400);
+    assert.equal((await req(env, `/api/calendars/${all.id}`, { method: "PUT", headers: auth, body: ics("Grade") })).status, 200);
+    assert.equal((await req(env, `/api/calendars/${classes.id}`, { method: "PUT", headers: auth, body: ics("Clases") })).status, 200);
+
+    const feed = await req(env, `/calendar/${all.token}.ics`);
     assert.equal(feed.status, 200);
     assert.equal(feed.headers.get("Content-Type"), "text/calendar; charset=utf-8");
-    assert.equal(await feed.text(), ics);
-    assert.equal((await req(env, `/calendar/${token}`)).status, 200);
+    assert.equal(await feed.text(), ics("Grade"));
+    assert.equal(await (await req(env, `/calendar/${classes.token}`)).text(), ics("Clases"));
     const etag = feed.headers.get("ETag") ?? "";
-    assert.equal((await req(env, `/calendar/${token}.ics`, { headers: { "If-None-Match": etag } })).status, 304);
-    assert.equal((await req(env, "/calendar/grc_wrongwrongwrongwrongwrong.ics")).status, 404);
+    assert.equal((await req(env, `/calendar/${all.token}.ics`, { headers: { "If-None-Match": etag } })).status, 304);
 
-    // A new address replaces the old one.
-    const { token: renewed } = await (await req(env, "/api/calendar/feed", { method: "POST", headers: auth })).json() as { token: string };
-    assert.equal((await req(env, `/calendar/${token}.ics`)).status, 404);
-    assert.equal((await req(env, `/calendar/${renewed}.ics`)).status, 200);
+    // Another channel can't touch them.
+    const other = await (await req(env, "/api/channels", { method: "POST" })).json() as { writeToken: string };
+    assert.equal((await req(env, `/api/calendars/${all.id}`, { method: "PUT", headers: { Authorization: `Bearer ${other.writeToken}` }, body: ics("x") })).status, 404);
 
-    // Turning the AI off leaves the calendar alone.
+    // A new address replaces the old one, for that calendar only.
+    const renewed = await (await req(env, `/api/calendars/${all.id}/token`, { method: "POST", headers: auth })).json() as { token: string };
+    assert.equal((await req(env, `/calendar/${all.token}.ics`)).status, 404);
+    assert.equal((await req(env, `/calendar/${renewed.token}.ics`)).status, 200);
+    assert.equal((await req(env, `/calendar/${classes.token}.ics`)).status, 200);
+
+    // Turning the AI off leaves the calendars alone.
     assert.equal((await req(env, "/api/snapshot", { method: "PUT", headers: auth, body: JSON.stringify(sampleSnapshot()) })).status, 200);
     assert.equal((await req(env, "/api/snapshot", { method: "DELETE", headers: auth })).status, 200);
-    assert.equal((await req(env, `/calendar/${renewed}.ics`)).status, 200);
+    assert.equal((await req(env, `/calendar/${renewed.token}.ics`)).status, 200);
 
-    // Turning the calendar off: subscribers get nothing.
-    assert.equal((await req(env, "/api/calendar", { method: "DELETE", headers: auth })).status, 200);
-    assert.equal((await req(env, `/calendar/${renewed}.ics`)).status, 404);
+    // Deleting one leaves the other; deleting the channel takes everything.
+    assert.equal((await req(env, `/api/calendars/${classes.id}`, { method: "DELETE", headers: auth })).status, 200);
+    assert.equal((await req(env, `/calendar/${classes.token}.ics`)).status, 404);
+    assert.equal((await req(env, "/api/channel", { method: "DELETE", headers: auth })).status, 200);
+    assert.equal((await req(env, `/calendar/${renewed.token}.ics`)).status, 404);
+  });
+
+  it("queues checked changes from an AI for the app to apply and report", async () => {
+    const env = createTestEnv();
+    const created = await (await req(env, "/api/channels", { method: "POST" })).json() as { writeToken: string };
+    const auth = { Authorization: `Bearer ${created.writeToken}` };
+    await req(env, "/api/snapshot", { method: "PUT", headers: auth, body: JSON.stringify(sampleSnapshot()) });
+    const token = await (await req(env, "/api/tokens", { method: "POST", headers: auth, body: JSON.stringify({ name: "Claude" }) })).json() as { token: string };
+    const call = async (name: string, args: Record<string, unknown>) => {
+      const res = await req(env, "/mcp", {
+        method: "POST",
+        headers: { Authorization: `Bearer ${token.token}`, "Content-Type": "application/json" },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name, arguments: args } }),
+      });
+      return (await res.json() as { result: { content: Array<{ text: string }>; isError?: boolean } }).result;
+    };
+
+    const tools = await (await req(env, "/mcp", {
+      method: "POST",
+      headers: { Authorization: `Bearer ${token.token}`, "Content-Type": "application/json" },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" }),
+    })).json() as { result: { tools: Array<{ name: string }> } };
+    for (const name of ["set_grade", "set_date", "set_notes", "add_subject", "add_class", "change_class", "remove_class", "list_changes"]) {
+      assert.ok(tools.result.tools.some((t) => t.name === name), name);
+    }
+
+    // Checked against the snapshot before queuing.
+    const subject = sampleSnapshot().courses[0].subjects[0];
+    assert.equal((await call("set_grade", { subject: "Química", item: "x", value: 5 })).isError, true);
+    const badItem = await call("set_grade", { subject: subject.name, item: "No existe", value: 5 });
+    assert.equal(badItem.isError, true);
+    assert.match(badItem.content[0].text, /Items:/);
+    assert.equal((await call("set_date", { subject: subject.name, date: "mañana" })).isError, true);
+    assert.equal((await call("add_subject", { name: "Redes", year: 2, items: [{ name: "Examen", weight: 60 }] })).isError, true);
+
+    const item = (function leaf(n: { kind: string; name: string; children?: unknown[] }): string {
+      return n.kind === "grade" ? n.name : leaf((n.children as Array<{ kind: string; name: string; children?: unknown[] }>)[0]);
+    })(subject.ordinary.evaluation as unknown as { kind: string; name: string; children?: unknown[] });
+    const queued = await call("set_grade", { subject: subject.name.toUpperCase(), item, value: 8.5 });
+    assert.equal(queued.isError, undefined);
+    const { id } = JSON.parse(queued.content[0].text) as { id: string };
+    assert.equal((await call("add_subject", { name: "Redes", year: 2, items: [{ name: "Examen", weight: 60, final_exam: true }, { name: "Prácticas", weight: 40, kind: "work" }] })).isError, undefined);
+    assert.equal((await call("add_class", { subject: subject.name, weekday: "lunes", start: "9:00", end: "11:00", room: "1.1" })).isError, undefined);
+
+    // The app collects them with the channel's token, oldest first, ids already resolved.
+    assert.equal((await req(env, "/api/operations")).status, 401);
+    const pending = await (await req(env, "/api/operations", { headers: auth })).json() as { operations: Array<{ id: string; tool: string; args: Record<string, unknown>; clientName: string }> };
+    assert.deepEqual(pending.operations.map((o) => o.tool), ["set_grade", "add_subject", "add_class"]);
+    assert.equal(pending.operations[0].args.subjectID, subject.id);
+    assert.equal(pending.operations[0].args.item, item);
+    assert.equal(pending.operations[0].clientName, "Claude");
+    assert.equal(pending.operations[1].args.items instanceof Array, true);
+    assert.equal(pending.operations[2].args.start, 540);
+
+    // And reports back; the AI sees it.
+    assert.equal((await req(env, `/api/operations/${id}`, { method: "POST", headers: auth, body: JSON.stringify({ status: "applied" }) })).status, 200);
+    const after = await (await req(env, "/api/operations", { headers: auth })).json() as { operations: unknown[] };
+    assert.equal(after.operations.length, 2);
+    const changes = JSON.parse((await call("list_changes", {})).content[0].text) as { changes: Array<{ id: string; status: string }> };
+    assert.equal(changes.changes.find((c) => c.id === id)?.status, "applied");
+
+    // The user can say no to changes.
+    const locked = { ...sampleSnapshot(), allowsChanges: false };
+    await req(env, "/api/snapshot", { method: "PUT", headers: auth, body: JSON.stringify(locked) });
+    assert.equal((await call("set_notes", { subject: subject.name, text: "x" })).isError, true);
   });
 
   it("rejects expired pairing codes and bad PKCE verifiers", async () => {

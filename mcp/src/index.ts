@@ -10,13 +10,16 @@ import {
   jsonResponse,
 } from "./channels.ts";
 import {
-  handleCreateFeed,
+  calendarRoute,
+  handleCreateCalendar,
   handleDeleteCalendar,
   handleDeleteSnapshot,
   handleGetFeed,
   handlePutCalendar,
+  handleRenewCalendar,
   isFeedPath,
 } from "./calendar.ts";
+import { handleCompleteOperation, handleListOperations } from "./operations.ts";
 import { handleMcp } from "./mcp.ts";
 import {
   handleAuthorizationServerMetadata,
@@ -93,15 +96,23 @@ export async function handleRequest(
   } else if (path === "/api/channel" && request.method === "DELETE") {
     response = await handleDeleteChannel(request, env.DB);
   }
-  // Subscribable calendar
-  else if (path === "/api/calendar" && request.method === "PUT") {
-    response = await handlePutCalendar(request, env.DB, nowMs);
-  } else if (path === "/api/calendar/feed" && request.method === "POST") {
-    response = await handleCreateFeed(request, env.DB);
-  } else if (path === "/api/calendar" && request.method === "DELETE") {
-    response = await handleDeleteCalendar(request, env.DB);
+  // Subscribable calendars
+  else if (path === "/api/calendars" && request.method === "POST") {
+    response = await handleCreateCalendar(request, env.DB, nowMs);
+  } else if (calendarRoute(path) && request.method === "PUT" && !calendarRoute(path)!.token) {
+    response = await handlePutCalendar(request, env.DB, calendarRoute(path)!.id, nowMs);
+  } else if (calendarRoute(path) && request.method === "POST" && calendarRoute(path)!.token) {
+    response = await handleRenewCalendar(request, env.DB, calendarRoute(path)!.id);
+  } else if (calendarRoute(path) && request.method === "DELETE" && !calendarRoute(path)!.token) {
+    response = await handleDeleteCalendar(request, env.DB, calendarRoute(path)!.id);
   } else if (isFeedPath(path) && (request.method === "GET" || request.method === "HEAD")) {
     response = await handleGetFeed(request, env.DB, path);
+  }
+  // Changes asked for by AIs, applied by the app
+  else if (path === "/api/operations" && request.method === "GET") {
+    response = await handleListOperations(request, env.DB);
+  } else if (path.startsWith("/api/operations/") && request.method === "POST") {
+    response = await handleCompleteOperation(request, env.DB, decodeURIComponent(path.slice("/api/operations/".length)), nowMs);
   } else {
     response = jsonResponse({ error: "not_found" }, 404);
   }

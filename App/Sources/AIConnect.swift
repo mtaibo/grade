@@ -44,6 +44,10 @@ final class AIConnection {
     private(set) var lastPublished: Date?
     private(set) var error: String?
     private(set) var tokens: [Token] = []
+    /// AIs may change Grade, not just read it (shared by every device).
+    private(set) var allowsChanges = true
+    /// Applies what AIs asked to change.
+    let changes: AIChanges
 
     private let library: Library
     private var publishTask: Task<Void, Never>?
@@ -51,7 +55,9 @@ final class AIConnection {
 
     init(library: Library) {
         self.library = library
+        changes = AIChanges(library: library)
         isEnabled = ChannelKeychain.load()?.hasAI ?? false
+        allowsChanges = ChannelKeychain.load()?.allowsAIChanges ?? true
         lastPublished = UserDefaults.standard.object(forKey: "aiLastPublished") as? Date
     }
 
@@ -72,7 +78,7 @@ final class AIConnection {
         await run {
             if let channel = ChannelKeychain.load() {
                 do {
-                    if channel.calendarToken != nil {
+                    if channel.hasCalendars {
                         try await GradeServer.send("DELETE", "/api/snapshot")
                         try ChannelKeychain.update { $0.ai = false }
                     } else {
@@ -95,6 +101,7 @@ final class AIConnection {
     /// Picks up a channel turned on or off from another device (the iCloud Keychain syncs it).
     func refreshState() {
         let enabled = ChannelKeychain.load()?.hasAI ?? false
+        allowsChanges = ChannelKeychain.load()?.allowsAIChanges ?? true
         if enabled != isEnabled {
             isEnabled = enabled
             if !enabled { tokens = [] }
@@ -137,9 +144,13 @@ final class AIConnection {
     }
 
     private func publish(force: Bool) async throws {
-        let data = try AISnapshot.encoder.encode(library.aiSnapshot())
+        var snapshot = library.aiSnapshot()
+        snapshot.allowsChanges = allowsChanges
+        let data = try AISnapshot.encoder.encode(snapshot)
         // `generatedAt` changes every time: compare without it so an unchanged library isn't resent.
-        let comparable = try AISnapshot.encoder.encode(library.aiSnapshot(now: .distantPast))
+        var still = library.aiSnapshot(now: .distantPast)
+        still.allowsChanges = allowsChanges
+        let comparable = try AISnapshot.encoder.encode(still)
         if !force, comparable == lastPublishedData, let lastPublished,
            Date.now.timeIntervalSince(lastPublished) < 3600 { return }
         struct Ok: Decodable { let ok: Bool? }
@@ -147,6 +158,21 @@ final class AIConnection {
         lastPublishedData = comparable
         lastPublished = .now
         UserDefaults.standard.set(lastPublished, forKey: "aiLastPublished")
+    }
+
+    // MARK: Changes from AIs
+
+    func setAllowsChanges(_ allows: Bool) async {
+        allowsChanges = allows
+        try? ChannelKeychain.update { $0.allowsAIChanges = allows }
+        // The server reads it from the copy: it turns down changes as soon as this arrives.
+        await run { try await self.publish(force: true) }
+    }
+
+    /// Applies what AIs asked to change since the last look.
+    func checkForChanges() async {
+        guard isEnabled else { return }
+        await changes.check()
     }
 
     // MARK: Links and tokens
@@ -233,12 +259,16 @@ enum ChannelKeychain {
         let writeToken: String
         /// «Conectar con IA» is on. `nil` in channels from before the calendar: those were the AI's.
         var ai: Bool?
-        /// The subscribable calendar's secret, while it's on.
+        /// The subscribable calendars, the same on every device.
+        var calendars: [SubscribedCalendar]?
+        /// AIs may change Grade (absent: yes).
+        var allowsAIChanges: Bool?
+        /// The single calendar of the first TestFlight builds, moved into `calendars` on load.
         var calendarToken: String?
-        /// What the subscribable calendar leaves out, the same on every device.
         var calendarFilter: CalendarFilter?
 
         var hasAI: Bool { ai ?? true }
+        var hasCalendars: Bool { !(calendars ?? []).isEmpty }
     }
 
     /// Changes the stored channel (there must be one).
@@ -262,6 +292,22 @@ enum ChannelKeychain {
     }
 
     static func load() -> Channel? {
+        guard var channel = loadStored() else { return nil }
+        // The one calendar of the first builds is the first of the list now (the server moved it
+        // to id "legacy-<channel>", same address).
+        if let token = channel.calendarToken, channel.calendars == nil {
+            channel.calendars = [SubscribedCalendar(
+                id: "legacy-\(channel.channelID)", name: "Grade", token: token,
+                filter: channel.calendarFilter ?? CalendarFilter(), colorHex: nil
+            )]
+            channel.calendarToken = nil
+            channel.calendarFilter = nil
+            try? save(channel)
+        }
+        return channel
+    }
+
+    private static func loadStored() -> Channel? {
         var query = base
         query[kSecReturnData as String] = true
         query[kSecMatchLimit as String] = kSecMatchLimitOne

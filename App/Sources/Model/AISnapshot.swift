@@ -17,6 +17,8 @@ struct AISnapshot: Codable, Equatable, Sendable {
     var activeScheduleID: UUID?
     var schedules: [Schedule]
     var archives: [ArchiveSummary]
+    /// The user lets AIs change Grade (Conectar con IA → Permitir cambios); `nil` = yes.
+    var allowsChanges: Bool? = nil
 
     nonisolated static var encoder: JSONEncoder {
         let encoder = JSONEncoder()

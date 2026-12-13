@@ -5,13 +5,34 @@ CREATE TABLE IF NOT EXISTS channels (
   write_token_hash TEXT NOT NULL UNIQUE,
   snapshot_json TEXT,
   updated_at INTEGER,
-  created_at INTEGER NOT NULL,
-  -- The subscribable calendar (see src/calendar.ts); added by migrations/0002_calendar.sql.
-  calendar_ics TEXT,
-  calendar_updated_at INTEGER,
-  calendar_token_hash TEXT
+  created_at INTEGER NOT NULL
 );
-CREATE UNIQUE INDEX IF NOT EXISTS idx_channels_calendar_token ON channels(calendar_token_hash);
+
+-- Subscribable calendars (src/calendar.ts), several per channel, each at its own address.
+CREATE TABLE IF NOT EXISTS calendars (
+  id TEXT PRIMARY KEY,
+  channel_id TEXT NOT NULL REFERENCES channels(id) ON DELETE CASCADE,
+  token_hash TEXT NOT NULL UNIQUE,
+  ics TEXT,
+  updated_at INTEGER,
+  created_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_calendars_channel ON calendars(channel_id);
+
+-- Changes AIs ask for, applied by the app (src/operations.ts).
+CREATE TABLE IF NOT EXISTS operations (
+  id TEXT PRIMARY KEY,
+  channel_id TEXT NOT NULL REFERENCES channels(id) ON DELETE CASCADE,
+  tool TEXT NOT NULL,
+  args_json TEXT NOT NULL,
+  summary TEXT NOT NULL,
+  client_name TEXT NOT NULL,
+  status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'applied', 'failed')),
+  message TEXT,
+  created_at INTEGER NOT NULL,
+  applied_at INTEGER
+);
+CREATE INDEX IF NOT EXISTS idx_operations_channel ON operations(channel_id, status);
 
 CREATE TABLE IF NOT EXISTS pairing_codes (
   code_hash TEXT PRIMARY KEY,

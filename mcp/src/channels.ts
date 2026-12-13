@@ -299,6 +299,8 @@ export async function handleDeleteChannel(
   await db.prepare("DELETE FROM pairing_codes WHERE channel_id = ?").bind(auth.channelId).run();
   await db.prepare("DELETE FROM oauth_codes WHERE channel_id = ?").bind(auth.channelId).run();
   await db.prepare("DELETE FROM oauth_tokens WHERE channel_id = ?").bind(auth.channelId).run();
+  await db.prepare("DELETE FROM calendars WHERE channel_id = ?").bind(auth.channelId).run();
+  await db.prepare("DELETE FROM operations WHERE channel_id = ?").bind(auth.channelId).run();
   await db.prepare("DELETE FROM channels WHERE id = ?").bind(auth.channelId).run();
 
   return jsonResponse({ ok: true });

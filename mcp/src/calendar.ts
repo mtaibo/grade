@@ -1,27 +1,59 @@
 import { authenticateWriter, jsonResponse } from "./channels.ts";
-import { randomToken, sha256Hex } from "./crypto.ts";
+import { randomToken, randomUUID, sha256Hex } from "./crypto.ts";
 import type { D1Database } from "./types.ts";
 
-// The subscribable calendar: the app writes the whole .ics (it already knows how to, and every
-// rule about what goes in stays in Swift), and anyone holding the feed's secret address reads it.
-// Calendar apps poll the address, so it is a plain GET with no header: the secret is in the path.
+// Subscribable calendars: a user can have several (one with everything, one with the timetable
+// and exams, one with hand-ins…), each at its own secret address so calendar apps give each its
+// own colour and show or hide it on its own. The app writes each whole .ics (every rule about what
+// goes in stays in Swift); calendar apps poll the address, so the secret is in the path.
 
 const MAX_CALENDAR_BYTES = 2 * 1024 * 1024; // 2 MiB
+const MAX_CALENDARS = 12;
 const FEED_PATH = /^\/calendar\/(grc_[A-Za-z0-9_-]{20,})(?:\.ics)?$/;
+const CALENDAR_PATH = /^\/api\/calendars\/([0-9a-zA-Z-]{8,64})(\/token)?$/;
 
 export function isFeedPath(path: string): boolean {
   return FEED_PATH.test(path);
 }
 
-/** PUT /api/calendar: the app's .ics replaces the stored one. */
-export async function handlePutCalendar(
+export function calendarRoute(path: string): { id: string; token: boolean } | null {
+  const match = CALENDAR_PATH.exec(path);
+  return match ? { id: match[1], token: match[2] === "/token" } : null;
+}
+
+/** POST /api/calendars: a new, empty calendar and its address. */
+export async function handleCreateCalendar(
   request: Request,
   db: D1Database,
   nowMs = Date.now(),
 ): Promise<Response> {
   const auth = await authenticateWriter(request, db);
   if (!auth) return jsonResponse({ error: "unauthorized" }, 401);
+  const count = await db
+    .prepare("SELECT COUNT(*) AS n FROM calendars WHERE channel_id = ?")
+    .bind(auth.channelId)
+    .first<{ n: number }>();
+  if ((count?.n ?? 0) >= MAX_CALENDARS) return jsonResponse({ error: "too_many_calendars" }, 409);
+  const id = randomUUID();
+  const token = randomToken("grc_", 32);
+  await db
+    .prepare(
+      "INSERT INTO calendars (id, channel_id, token_hash, ics, updated_at, created_at) VALUES (?, ?, ?, NULL, NULL, ?)",
+    )
+    .bind(id, auth.channelId, await sha256Hex(token), nowMs)
+    .run();
+  return jsonResponse({ id, token }, 201);
+}
 
+/** PUT /api/calendars/<id>: the app's .ics replaces the stored one. */
+export async function handlePutCalendar(
+  request: Request,
+  db: D1Database,
+  id: string,
+  nowMs = Date.now(),
+): Promise<Response> {
+  const auth = await authenticateWriter(request, db);
+  if (!auth) return jsonResponse({ error: "unauthorized" }, 401);
   const ics = await request.text();
   if (new TextEncoder().encode(ics).byteLength > MAX_CALENDAR_BYTES) {
     return jsonResponse({ error: "payload_too_large" }, 413);
@@ -29,41 +61,40 @@ export async function handlePutCalendar(
   if (!ics.startsWith("BEGIN:VCALENDAR") || !ics.trimEnd().endsWith("END:VCALENDAR")) {
     return jsonResponse({ error: "invalid_calendar" }, 400);
   }
-  await db
-    .prepare("UPDATE channels SET calendar_ics = ?, calendar_updated_at = ? WHERE id = ?")
-    .bind(ics, nowMs, auth.channelId)
+  const res = await db
+    .prepare("UPDATE calendars SET ics = ?, updated_at = ? WHERE id = ? AND channel_id = ?")
+    .bind(ics, nowMs, id, auth.channelId)
     .run();
+  if ((res.meta.changes ?? 0) === 0) return jsonResponse({ error: "not_found" }, 404);
   return jsonResponse({ ok: true, updatedAt: nowMs });
 }
 
-/** POST /api/calendar/feed: a new secret address; the old one stops working at once. */
-export async function handleCreateFeed(
+/** POST /api/calendars/<id>/token: a new address for it; the old one stops working at once. */
+export async function handleRenewCalendar(
   request: Request,
   db: D1Database,
+  id: string,
 ): Promise<Response> {
   const auth = await authenticateWriter(request, db);
   if (!auth) return jsonResponse({ error: "unauthorized" }, 401);
   const token = randomToken("grc_", 32);
-  await db
-    .prepare("UPDATE channels SET calendar_token_hash = ? WHERE id = ?")
-    .bind(await sha256Hex(token), auth.channelId)
+  const res = await db
+    .prepare("UPDATE calendars SET token_hash = ? WHERE id = ? AND channel_id = ?")
+    .bind(await sha256Hex(token), id, auth.channelId)
     .run();
-  return jsonResponse({ token }, 201);
+  if ((res.meta.changes ?? 0) === 0) return jsonResponse({ error: "not_found" }, 404);
+  return jsonResponse({ id, token });
 }
 
-/** DELETE /api/calendar: the calendar and its address are gone; subscribers get 404. */
+/** DELETE /api/calendars/<id>: gone; subscribers get 404. Absent is fine. */
 export async function handleDeleteCalendar(
   request: Request,
   db: D1Database,
+  id: string,
 ): Promise<Response> {
   const auth = await authenticateWriter(request, db);
   if (!auth) return jsonResponse({ error: "unauthorized" }, 401);
-  await db
-    .prepare(
-      "UPDATE channels SET calendar_ics = NULL, calendar_updated_at = NULL, calendar_token_hash = NULL WHERE id = ?",
-    )
-    .bind(auth.channelId)
-    .run();
+  await db.prepare("DELETE FROM calendars WHERE id = ? AND channel_id = ?").bind(id, auth.channelId).run();
   return jsonResponse({ ok: true });
 }
 
@@ -76,17 +107,17 @@ export async function handleGetFeed(
   const token = FEED_PATH.exec(path)?.[1];
   if (!token) return jsonResponse({ error: "not_found" }, 404);
   const row = await db
-    .prepare("SELECT calendar_ics, calendar_updated_at FROM channels WHERE calendar_token_hash = ?")
+    .prepare("SELECT ics, updated_at FROM calendars WHERE token_hash = ?")
     .bind(await sha256Hex(token))
-    .first<{ calendar_ics: string | null; calendar_updated_at: number | null }>();
-  if (!row || !row.calendar_ics) {
+    .first<{ ics: string | null; updated_at: number | null }>();
+  if (!row || !row.ics) {
     return new Response("Not found\n", { status: 404, headers: { "Content-Type": "text/plain; charset=utf-8" } });
   }
-  const etag = `"${row.calendar_updated_at ?? 0}"`;
+  const etag = `"${row.updated_at ?? 0}"`;
   if (request.headers.get("If-None-Match") === etag) {
     return new Response(null, { status: 304, headers: { ETag: etag } });
   }
-  return new Response(request.method === "HEAD" ? null : row.calendar_ics, {
+  return new Response(request.method === "HEAD" ? null : row.ics, {
     status: 200,
     headers: {
       "Content-Type": "text/calendar; charset=utf-8",
@@ -98,8 +129,8 @@ export async function handleGetFeed(
   });
 }
 
-/** DELETE /api/snapshot: «Conectar con IA» off while the calendar stays: the copy and every
- *  AI link go, the channel remains. */
+/** DELETE /api/snapshot: «Conectar con IA» off while calendars stay: the copy, every AI link and
+ *  any change an AI left pending go; the channel remains. */
 export async function handleDeleteSnapshot(
   request: Request,
   db: D1Database,
@@ -109,6 +140,7 @@ export async function handleDeleteSnapshot(
   await db.prepare("DELETE FROM pairing_codes WHERE channel_id = ?").bind(auth.channelId).run();
   await db.prepare("DELETE FROM oauth_codes WHERE channel_id = ?").bind(auth.channelId).run();
   await db.prepare("DELETE FROM oauth_tokens WHERE channel_id = ?").bind(auth.channelId).run();
+  await db.prepare("DELETE FROM operations WHERE channel_id = ?").bind(auth.channelId).run();
   await db
     .prepare("UPDATE channels SET snapshot_json = NULL, updated_at = NULL WHERE id = ?")
     .bind(auth.channelId)

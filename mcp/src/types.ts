@@ -25,6 +25,8 @@ export interface AISnapshot {
   activeScheduleID?: string | null;
   schedules: ScheduleInfo[];
   archives: ArchiveSummary[];
+  /** The user lets AIs change Grade (absent: yes). */
+  allowsChanges?: boolean;
 }
 
 export interface StudyInfo {

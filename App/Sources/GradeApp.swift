@@ -37,7 +37,10 @@ struct GradeApp: App {
         let cloud = CloudSync(library: library)
         let ai = AIConnection(library: library)
         let calendarFeed = CalendarFeed(library: library)
-        calendarFeed.colorHex = { AccentChoice.storedHex() }
+        #if os(iOS)
+        DailyRefresh.checkAIChanges = { await ai.checkForChanges() }
+        #endif
+        calendarFeed.appColorHex = { AccentChoice.storedHex() }
         #if os(iOS)
         let watchLink = WatchLink(library: library)
         self.watchLink = watchLink
@@ -146,12 +149,22 @@ struct GradeApp: App {
                 await cloud.refresh()
             }
         }
+        // Changes an AI asked for go in while the app is open, within seconds.
+        .task(id: scenePhase) {
+            guard scenePhase == .active else { return }
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .seconds(15))
+                guard !Task.isCancelled else { return }
+                await ai.checkForChanges()
+            }
+        }
         .onChange(of: scenePhase) { _, phase in
             switch phase {
             case .active:
                 library.reloadIfNeeded()
                 Task { await cloud.refreshOnOpening() }
                 ai.publishIfStale()
+                Task { await ai.checkForChanges() }
                 calendarFeed.publishIfStale()
                 // Dates go by and settings change outside the app: both worked out again.
                 AlertScheduler.shared.noteChange()

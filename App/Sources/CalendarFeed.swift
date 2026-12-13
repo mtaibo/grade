@@ -2,23 +2,73 @@ import Foundation
 import Observation
 import SwiftUI
 
-/// The subscribable «Grade» calendar: one read-only calendar with the study's dates and classes,
-/// served from Grade's server at a secret address that Calendario (or Google, Outlook…) subscribes
-/// to. The app writes the whole .ics a few seconds after every change; what goes in is chosen
-/// here (whole kinds, single subjects) and shared by every device through the iCloud Keychain.
+/// One subscribable calendar: its name, colour, what goes in and its secret address.
+struct SubscribedCalendar: Codable, Equatable, Identifiable {
+    let id: String
+    var name: String
+    var token: String
+    var filter: CalendarFilter
+    /// "#RRGGBB"; `nil` = the app's colour.
+    var colorHex: String?
+
+    /// Quick starts for a new calendar: what it holds, its name and colour.
+    enum Preset: CaseIterable, Identifiable {
+        case everything, scheduleAndExams, work, classes, exams
+
+        var id: Self { self }
+
+        var name: String {
+            switch self {
+            case .everything: "Grade"
+            case .scheduleAndExams: "Horario y exámenes"
+            case .work: "Trabajos y entregas"
+            case .classes: "Clases"
+            case .exams: "Exámenes y controles"
+            }
+        }
+
+        var shown: Set<CalendarGroup> {
+            switch self {
+            case .everything: Set(CalendarGroup.allCases)
+            case .scheduleAndExams: [.classes, .exams, .quizzes]
+            case .work: [.work, .other]
+            case .classes: [.classes]
+            case .exams: [.exams, .quizzes]
+            }
+        }
+
+        var colorHex: String? {
+            switch self {
+            case .everything: nil
+            case .scheduleAndExams: "#0A84FF"
+            case .work: "#FF9F0A"
+            case .classes: "#30B0C7"
+            case .exams: "#FF3B30"
+            }
+        }
+
+        var filter: CalendarFilter {
+            CalendarFilter(hiddenGroups: Set(CalendarGroup.allCases.filter { !shown.contains($0) }.map(\.rawValue)))
+        }
+    }
+}
+
+/// The subscribable calendars: each a read-only calendar with the dates and classes it's set to
+/// hold, served from Grade's server at its own secret address, so Calendario (or Google,
+/// Outlook…) gives each its own colour and shows or hides it on its own. The app writes each
+/// whole .ics a few seconds after every change; the list and every setting are shared by the
+/// user's devices through the iCloud Keychain.
 @MainActor @Observable
 final class CalendarFeed {
-    private(set) var isEnabled = false
+    private(set) var calendars: [SubscribedCalendar] = []
     private(set) var isWorking = false
     private(set) var error: String?
     private(set) var lastPublished: Date?
-    private(set) var filter = CalendarFilter()
-    private var token: String?
 
     @ObservationIgnored private let library: Library
     @ObservationIgnored private var publishTask: Task<Void, Never>?
-    @ObservationIgnored private var lastPublishedICS: String?
-    @ObservationIgnored var colorHex: () -> String? = { nil }
+    @ObservationIgnored private var lastPublishedICS: [String: String] = [:]
+    @ObservationIgnored var appColorHex: () -> String? = { nil }
 
     init(library: Library) {
         self.library = library
@@ -26,88 +76,106 @@ final class CalendarFeed {
         refreshState()
     }
 
+    var isEnabled: Bool { !calendars.isEmpty }
+
+    func calendar(id: String) -> SubscribedCalendar? { calendars.first { $0.id == id } }
+
     /// The address calendar apps poll (what Google Calendar's «From URL» wants).
-    var feedURL: URL? {
-        token.map { GradeServer.base.appending(path: "calendar/\($0).ics") }
+    static func feedURL(_ calendar: SubscribedCalendar) -> URL {
+        GradeServer.base.appending(path: "calendar/\(calendar.token).ics")
     }
 
     /// The same as `webcal://`, which Calendario on iPhone and Mac offers to subscribe to.
-    var subscribeURL: URL? {
-        feedURL.flatMap { URL(string: "webcal://" + $0.absoluteString.dropFirst("https://".count)) }
+    static func subscribeURL(_ calendar: SubscribedCalendar) -> URL? {
+        URL(string: "webcal://" + feedURL(calendar).absoluteString.dropFirst("https://".count))
     }
 
-    /// The events that go in, with this filter.
-    var events: [CalendarEventSpec] { library.calendarEvents.filter(filter.includes) }
+    func events(of calendar: SubscribedCalendar) -> [CalendarEventSpec] {
+        library.calendarEvents.filter(calendar.filter.includes)
+    }
 
     /// Picks up what another device changed (the iCloud Keychain syncs it).
     func refreshState() {
-        let channel = ChannelKeychain.load()
-        token = channel?.calendarToken
-        isEnabled = token != nil
-        filter = channel?.calendarFilter ?? CalendarFilter()
+        let stored = ChannelKeychain.load()?.calendars ?? []
+        if stored != calendars { calendars = stored }
     }
 
-    // MARK: Turning it on and off
+    // MARK: Adding and removing
 
-    func enable() async {
+    @discardableResult
+    func add(_ preset: SubscribedCalendar.Preset) async -> SubscribedCalendar? {
+        var made: SubscribedCalendar?
         await run {
             try await GradeServer.ensureChannel()
-            try await self.publish(force: true)
-            struct Feed: Decodable { let token: String }
-            let feed: Feed = try await GradeServer.request("POST", "/api/calendar/feed")
-            try ChannelKeychain.update { $0.calendarToken = feed.token }
-            self.refreshState()
+            struct Created: Decodable { let id: String; let token: String }
+            let created: Created = try await GradeServer.request("POST", "/api/calendars")
+            let calendar = SubscribedCalendar(id: created.id, name: preset.name, token: created.token, filter: preset.filter, colorHex: preset.colorHex)
+            try self.store { $0.append(calendar) }
+            try await self.publish(calendar, force: true)
+            made = calendar
         }
+        return made
     }
 
-    /// The calendar goes from the server: subscriptions to it stop showing anything.
-    func disable() async {
+    /// Gone from the server: subscriptions to it stop showing anything.
+    func remove(_ calendar: SubscribedCalendar) async {
         await run {
-            guard let channel = ChannelKeychain.load() else { return self.refreshState() }
             do {
-                if channel.hasAI {
-                    try await GradeServer.send("DELETE", "/api/calendar")
-                    try ChannelKeychain.update { $0.calendarToken = nil }
-                } else {
-                    try await GradeServer.send("DELETE", "/api/channel")
-                    ChannelKeychain.delete()
-                }
-            } catch AIConnectError.unauthorized {
+                try await GradeServer.send("DELETE", "/api/calendars/\(calendar.id)")
+            } catch AIConnectError.server(404) {}
+            try self.store { $0.removeAll { $0.id == calendar.id } }
+            self.lastPublishedICS[calendar.id] = nil
+            // Nothing left on the channel: it goes too.
+            if let channel = ChannelKeychain.load(), !channel.hasAI, !channel.hasCalendars {
+                try? await GradeServer.send("DELETE", "/api/channel")
                 ChannelKeychain.delete()
             }
-            self.lastPublishedICS = nil
-            self.refreshState()
         }
     }
 
-    /// A new secret address: whoever had the old one stops seeing the calendar.
-    func renewAddress() async {
+    /// A new secret address: whoever had the old one stops seeing it.
+    func renewAddress(_ calendar: SubscribedCalendar) async {
         await run {
-            struct Feed: Decodable { let token: String }
-            let feed: Feed = try await GradeServer.request("POST", "/api/calendar/feed")
-            try ChannelKeychain.update { $0.calendarToken = feed.token }
-            self.refreshState()
+            struct Renewed: Decodable { let token: String }
+            let renewed: Renewed = try await GradeServer.request("POST", "/api/calendars/\(calendar.id)/token")
+            try self.store { list in
+                if let index = list.firstIndex(where: { $0.id == calendar.id }) { list[index].token = renewed.token }
+            }
         }
     }
 
-    // MARK: What goes in
+    // MARK: Changing one
 
-    func isShown(_ group: CalendarGroup) -> Bool { !filter.hiddenGroups.contains(group.rawValue) }
-
-    func setShown(_ shown: Bool, _ group: CalendarGroup) {
-        changeFilter { if shown { $0.hiddenGroups.remove(group.rawValue) } else { $0.hiddenGroups.insert(group.rawValue) } }
-    }
-
-    func isShown(subject id: UUID) -> Bool { !filter.hiddenSubjects.contains(id) }
-
-    func setShown(_ shown: Bool, subject id: UUID) {
-        changeFilter { if shown { $0.hiddenSubjects.remove(id) } else { $0.hiddenSubjects.insert(id) } }
-    }
-
-    private func changeFilter(_ change: (inout CalendarFilter) -> Void) {
-        change(&filter)
-        try? ChannelKeychain.update { $0.calendarFilter = self.filter }
+    func update(_ id: String, _ change: (inout SubscribedCalendar) -> Void) {
+        guard var calendar = calendar(id: id) else { return }
+        change(&calendar)
+        try? store { list in
+            if let index = list.firstIndex(where: { $0.id == id }) { list[index] = calendar }
+        }
         noteChange()
+    }
+
+    func isShown(_ group: CalendarGroup, in id: String) -> Bool {
+        !(calendar(id: id)?.filter.hiddenGroups.contains(group.rawValue) ?? false)
+    }
+
+    func setShown(_ shown: Bool, _ group: CalendarGroup, in id: String) {
+        update(id) { if shown { $0.filter.hiddenGroups.remove(group.rawValue) } else { $0.filter.hiddenGroups.insert(group.rawValue) } }
+    }
+
+    func isShown(subject: UUID, in id: String) -> Bool {
+        !(calendar(id: id)?.filter.hiddenSubjects.contains(subject) ?? false)
+    }
+
+    func setShown(_ shown: Bool, subject: UUID, in id: String) {
+        update(id) { if shown { $0.filter.hiddenSubjects.remove(subject) } else { $0.filter.hiddenSubjects.insert(subject) } }
+    }
+
+    private func store(_ change: (inout [SubscribedCalendar]) -> Void) throws {
+        var list = ChannelKeychain.load()?.calendars ?? []
+        change(&list)
+        try ChannelKeychain.update { $0.calendars = list }
+        calendars = list
     }
 
     // MARK: Publishing
@@ -131,9 +199,9 @@ final class CalendarFeed {
     }
 
     func publishNow() async {
-        guard isEnabled else { return }
+        refreshState()
         do {
-            try await publish(force: false)
+            for calendar in calendars { try await publish(calendar, force: false) }
             error = nil
         } catch AIConnectError.unauthorized {
             ChannelKeychain.delete()
@@ -143,15 +211,15 @@ final class CalendarFeed {
         }
     }
 
-    private func publish(force: Bool) async throws {
-        let events = self.events
-        let name = "Grade"
+    private func publish(_ calendar: SubscribedCalendar, force: Bool) async throws {
+        let events = events(of: calendar)
+        let color = calendar.colorHex ?? appColorHex()
         // DTSTAMP changes every time: compare without it so an unchanged calendar isn't resent.
-        let comparable = ICSWriter.ics(events, name: name, now: .distantPast, feed: true, colorHex: colorHex())
-        if !force, comparable == lastPublishedICS { return }
-        let ics = ICSWriter.ics(events, name: name, feed: true, colorHex: colorHex())
-        try await GradeServer.send("PUT", "/api/calendar", body: Data(ics.utf8), contentType: "text/calendar; charset=utf-8")
-        lastPublishedICS = comparable
+        let comparable = ICSWriter.ics(events, name: calendar.name, now: .distantPast, feed: true, colorHex: color)
+        if !force, comparable == lastPublishedICS[calendar.id] { return }
+        let ics = ICSWriter.ics(events, name: calendar.name, feed: true, colorHex: color)
+        try await GradeServer.send("PUT", "/api/calendars/\(calendar.id)", body: Data(ics.utf8), contentType: "text/calendar; charset=utf-8")
+        lastPublishedICS[calendar.id] = comparable
         lastPublished = .now
         UserDefaults.standard.set(lastPublished, forKey: "calendarFeedLastPublished")
     }
@@ -168,91 +236,47 @@ final class CalendarFeed {
     }
 }
 
-// MARK: - Screen
+// MARK: - Screens
 
-/// Cuenta → Calendario: the subscribable «Grade» calendar and what goes in it; on iPhone, the
-/// older way (writing the events into the iPhone's own calendars) under «Avanzado».
+/// Cuenta → Calendario: the subscribable calendars (one with everything, or several, each with
+/// its own colour); on iPhone, the older way (writing into the iPhone's calendars) under Avanzado.
 struct CalendarSubscriptionView: View {
-    @Environment(Library.self) private var library
     @Environment(CalendarFeed.self) private var feed
-    @Environment(\.openURL) private var openURL
-    @State private var isConfirmingOff = false
-    @State private var isConfirmingRenew = false
-    @State private var copied = false
+    @State private var opened: SubscribedCalendar.ID?
 
     var body: some View {
         Form {
             Section {
-                Toggle(isOn: Binding(get: { feed.isEnabled }, set: { on in
-                    if on { Task { await feed.enable() } } else { isConfirmingOff = true }
-                })) {
-                    AccountRow(title: "Calendario de Grade", detail: summary, symbol: "calendar")
-                }
-                .disabled(feed.isWorking)
-            } footer: {
-                Text("Un solo calendario, «Grade», con tus exámenes, entregas y clases, al que te suscribes desde Calendario, Google Calendar u Outlook. Se actualiza solo cuando cambias algo en Grade y no se edita fuera de la app. Para tenerlo, Grade guarda una copia de esas fechas en su servidor, en una dirección secreta.")
-            }
-
-            if feed.isEnabled {
-                Section {
-                    if let url = feed.subscribeURL {
-                        Button("Suscribirse en Calendario", systemImage: "calendar.badge.plus") { openURL(url) }
-                    }
-                    if let url = feed.feedURL {
-                        Button {
-                            Pasteboard.copy(url.absoluteString)
-                            copied = true
-                        } label: {
+                ForEach(feed.calendars) { calendar in
+                    NavigationLink(value: calendar.id) {
+                        HStack(spacing: 12) {
+                            Circle()
+                                .fill(Color(hex: calendar.colorHex) ?? .accentColor)
+                                .frame(width: 12, height: 12)
                             VStack(alignment: .leading, spacing: 2) {
-                                Label(copied ? "Enlace copiado" : "Copiar enlace", systemImage: copied ? "checkmark" : "link")
-                                Text(url.absoluteString)
-                                    .font(.footnote.monospaced())
+                                Text(calendar.name)
+                                let count = feed.events(of: calendar).count
+                                Text(count == 1 ? "1 evento" : "\(count) eventos")
+                                    .font(.caption)
                                     .foregroundStyle(.secondary)
-                                    .lineLimit(1)
-                                    .truncationMode(.middle)
                             }
                         }
                     }
-                } header: {
-                    Text("Suscribirse")
-                } footer: {
-                    Text("En el iPhone o el Mac, «Suscribirse en Calendario». En Google Calendar: Otros calendarios → Desde URL, y pega el enlace. Los cambios tardan en llegar lo que tarde tu calendario en consultarlo (en el iPhone, Ajustes → Apps → Calendario → Cuentas → Obtener datos).")
                 }
-
-                Section {
-                    ForEach(CalendarGroup.allCases) { group in
-                        Toggle(isOn: Binding(get: { feed.isShown(group) }, set: { feed.setShown($0, group) })) {
-                            Label(group.title, systemImage: group.symbol)
+                Menu {
+                    ForEach(SubscribedCalendar.Preset.allCases) { preset in
+                        Button(preset.name) {
+                            Task { if let made = await feed.add(preset) { opened = made.id } }
                         }
                     }
-                    NavigationLink {
-                        CalendarSubjectsView()
-                    } label: {
-                        LabeledContent("Asignaturas") {
-                            Text(hiddenSubjectsText)
-                        }
-                    }
-                } header: {
-                    Text("Qué incluye")
-                } footer: {
-                    Text("Lo que quites deja de salir en el calendario, en todos tus dispositivos.")
+                } label: {
+                    Label(feed.calendars.isEmpty ? "Crear un calendario" : "Añadir otro calendario", systemImage: "plus.circle")
                 }
-
-                Section {
-                    if let last = feed.lastPublished {
-                        LabeledContent("Actualizado") {
-                            Text(last, format: .relative(presentation: .named))
-                        }
-                    }
-                    Button("Actualizar ahora", systemImage: "arrow.triangle.2.circlepath") {
-                        Task { await feed.publishNow() }
-                    }
-                    Button("Cambiar el enlace", systemImage: "arrow.clockwise", role: .destructive) {
-                        isConfirmingRenew = true
-                    }
-                } footer: {
-                    Text("Si has compartido el enlace sin querer, cámbialo: el antiguo deja de funcionar y tendrás que suscribirte otra vez.")
-                }
+                .disabled(feed.isWorking)
+            } header: {
+                Text("Calendarios para suscribirte")
+            } footer: {
+                Text("Cada calendario es de solo lectura y se actualiza solo cuando cambias algo en Grade. Puedes tener uno con todo («Grade») o varios (por ejemplo, horario y exámenes, y trabajos aparte), y en Calendario cada uno tiene su color y se muestra u oculta por separado. Para tenerlos, Grade guarda esas fechas en su servidor, cada calendario en una dirección secreta.")
             }
 
             if let error = feed.error {
@@ -276,7 +300,7 @@ struct CalendarSubscriptionView: View {
             } header: {
                 Text("Avanzado")
             } footer: {
-                Text("Escribe los eventos en los calendarios de tu iPhone, cada tipo donde quieras, sin pasar por el servidor de Grade. O exporta un archivo .ics de una vez.")
+                Text("Escribe los eventos en los calendarios de tu iPhone, sin pasar por el servidor de Grade. O exporta un archivo .ics de una vez.")
             }
             #endif
         }
@@ -285,33 +309,131 @@ struct CalendarSubscriptionView: View {
         #if os(iOS)
         .navigationBarTitleDisplayMode(.inline)
         #endif
+        .navigationDestination(for: SubscribedCalendar.ID.self) { id in
+            SubscribedCalendarView(id: id)
+        }
+        .navigationDestination(item: $opened) { id in
+            SubscribedCalendarView(id: id)
+        }
         .onAppear { feed.refreshState() }
-        .confirmationDialog("¿Desactivar el calendario de Grade?", isPresented: $isConfirmingOff, titleVisibility: .visible) {
-            Button("Desactivar", role: .destructive) { Task { await feed.disable() } }
-        } message: {
-            Text("Se borra del servidor y el calendario al que te suscribiste se queda vacío. Puedes eliminar la suscripción en Calendario.")
-        }
-        .confirmationDialog("¿Cambiar el enlace?", isPresented: $isConfirmingRenew, titleVisibility: .visible) {
-            Button("Cambiar el enlace", role: .destructive) { Task { await feed.renewAddress() } }
-        } message: {
-            Text("El enlace actual deja de funcionar: tendrás que suscribirte otra vez con el nuevo.")
-        }
-    }
-
-    private var summary: String {
-        guard feed.isEnabled else { return "Desactivado" }
-        let count = feed.events.count
-        return count == 1 ? "1 evento" : "\(count) eventos"
-    }
-
-    private var hiddenSubjectsText: String {
-        let hidden = library.courses.flatMap(\.subjects).filter { !feed.isShown(subject: $0.id) }.count
-        return hidden == 0 ? "Todas" : hidden == 1 ? "1 oculta" : "\(hidden) ocultas"
     }
 }
 
-/// Which subjects go in the calendar.
+/// One subscribable calendar: name, colour, how to subscribe, what goes in, its address.
+private struct SubscribedCalendarView: View {
+    let id: SubscribedCalendar.ID
+
+    @Environment(Library.self) private var library
+    @Environment(CalendarFeed.self) private var feed
+    @Environment(\.openURL) private var openURL
+    @Environment(\.dismiss) private var dismiss
+    @State private var copied = false
+    @State private var isConfirmingRenew = false
+    @State private var isConfirmingDelete = false
+
+    var body: some View {
+        if let calendar = feed.calendar(id: id) {
+            Form {
+                Section {
+                    TextField("Nombre", text: Binding(
+                        get: { calendar.name },
+                        set: { name in feed.update(id) { $0.name = name.isEmpty ? "Grade" : name } }
+                    ))
+                    ColorPicker("Color", selection: Binding(
+                        get: { Color(hex: calendar.colorHex) ?? .accentColor },
+                        set: { color in feed.update(id) { $0.colorHex = color.hexString } }
+                    ), supportsOpacity: false)
+                } footer: {
+                    Text("El nombre y el color con que llega a Calendario al suscribirte. Después, el color se cambia también en Calendario.")
+                }
+
+                Section {
+                    if let url = CalendarFeed.subscribeURL(calendar) {
+                        Button("Suscribirse en Calendario", systemImage: "calendar.badge.plus") { openURL(url) }
+                    }
+                    Button {
+                        Pasteboard.copy(CalendarFeed.feedURL(calendar).absoluteString)
+                        copied = true
+                    } label: {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Label(copied ? "Enlace copiado" : "Copiar enlace", systemImage: copied ? "checkmark" : "link")
+                            Text(CalendarFeed.feedURL(calendar).absoluteString)
+                                .font(.footnote.monospaced())
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                                .truncationMode(.middle)
+                        }
+                    }
+                } header: {
+                    Text("Suscribirse")
+                } footer: {
+                    Text("En el iPhone o el Mac, «Suscribirse en Calendario». En Google Calendar: Otros calendarios → Desde URL, y pega el enlace. Los cambios tardan lo que tarde tu calendario en consultarlo (en el iPhone, Ajustes → Apps → Calendario → Cuentas → Obtener datos).")
+                }
+
+                Section {
+                    ForEach(CalendarGroup.allCases) { group in
+                        Toggle(isOn: Binding(get: { feed.isShown(group, in: id) }, set: { feed.setShown($0, group, in: id) })) {
+                            Label(group.title, systemImage: group.symbol)
+                        }
+                    }
+                    NavigationLink {
+                        CalendarSubjectsView(id: id)
+                    } label: {
+                        LabeledContent("Asignaturas") {
+                            let hidden = library.courses.flatMap(\.subjects).filter { !feed.isShown(subject: $0.id, in: id) }.count
+                            Text(hidden == 0 ? "Todas" : hidden == 1 ? "1 oculta" : "\(hidden) ocultas")
+                        }
+                    }
+                } header: {
+                    Text("Qué incluye")
+                } footer: {
+                    let count = feed.events(of: calendar).count
+                    Text(count == 1 ? "1 evento ahora." : "\(count) eventos ahora.")
+                }
+
+                Section {
+                    if let last = feed.lastPublished {
+                        LabeledContent("Actualizado") {
+                            Text(last, format: .relative(presentation: .named))
+                        }
+                    }
+                    Button("Actualizar ahora", systemImage: "arrow.triangle.2.circlepath") {
+                        Task { await feed.publishNow() }
+                    }
+                    Button("Cambiar el enlace", systemImage: "arrow.clockwise") { isConfirmingRenew = true }
+                    Button("Eliminar calendario", systemImage: "trash", role: .destructive) { isConfirmingDelete = true }
+                } footer: {
+                    Text("Si has compartido el enlace sin querer, cámbialo: el antiguo deja de funcionar y tendrás que suscribirte otra vez.")
+                }
+            }
+            .formStyle(.grouped)
+            .navigationTitle(calendar.name)
+            .disabled(feed.isWorking)
+            .confirmationDialog("¿Cambiar el enlace?", isPresented: $isConfirmingRenew, titleVisibility: .visible) {
+                Button("Cambiar el enlace", role: .destructive) { Task { await feed.renewAddress(calendar) } }
+            } message: {
+                Text("El enlace actual deja de funcionar: tendrás que suscribirte otra vez con el nuevo.")
+            }
+            .confirmationDialog("¿Eliminar «\(calendar.name)»?", isPresented: $isConfirmingDelete, titleVisibility: .visible) {
+                Button("Eliminar", role: .destructive) {
+                    Task {
+                        await feed.remove(calendar)
+                        dismiss()
+                    }
+                }
+            } message: {
+                Text("Se borra del servidor y el calendario al que te suscribiste se queda vacío. Puedes quitar la suscripción en Calendario.")
+            }
+        } else {
+            ContentUnavailableView("Este calendario ya no está", systemImage: "calendar.badge.exclamationmark")
+        }
+    }
+}
+
+/// Which subjects go in one calendar.
 private struct CalendarSubjectsView: View {
+    let id: SubscribedCalendar.ID
+
     @Environment(Library.self) private var library
     @Environment(CalendarFeed.self) private var feed
 
@@ -321,8 +443,8 @@ private struct CalendarSubjectsView: View {
                 Section(library.degree.yearLabel(course.year)) {
                     ForEach(course.subjects) { record in
                         Toggle(record.subject.name, isOn: Binding(
-                            get: { feed.isShown(subject: record.id) },
-                            set: { feed.setShown($0, subject: record.id) }
+                            get: { feed.isShown(subject: record.id, in: id) },
+                            set: { feed.setShown($0, subject: record.id, in: id) }
                         ))
                     }
                 }
@@ -341,5 +463,22 @@ enum Pasteboard {
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString(text, forType: .string)
         #endif
+    }
+}
+
+extension Color {
+    /// "#RRGGBB".
+    init?(hex: String?) {
+        guard let hex, hex.count == 7, hex.hasPrefix("#"), let value = Int(hex.dropFirst(), radix: 16) else { return nil }
+        self.init(red: Double((value >> 16) & 0xFF) / 255, green: Double((value >> 8) & 0xFF) / 255, blue: Double(value & 0xFF) / 255)
+    }
+
+    /// "#RRGGBB" in the light appearance.
+    var hexString: String {
+        var environment = EnvironmentValues()
+        environment.colorScheme = .light
+        let resolved = resolve(in: environment)
+        let byte = { (value: Float) in Int((min(max(value, 0), 1) * 255).rounded()) }
+        return String(format: "#%02X%02X%02X", byte(resolved.red), byte(resolved.green), byte(resolved.blue))
     }
 }
