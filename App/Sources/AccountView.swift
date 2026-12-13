@@ -8,6 +8,7 @@ struct AccountView: View {
     /// Whether Cuenta is the tab on screen: its tip waits for the user to come back to it.
     let isCurrentTab: Bool
     @Environment(Library.self) private var library
+    @Environment(CalendarFeed.self) private var calendarFeed
     @AppStorage(GradeTips.shownKey) private var tipsShown = true
     /// Tips just turned back on from here: this screen's own waits until Cuenta is opened again,
     /// instead of popping up under the finger that asked for them.
@@ -121,17 +122,15 @@ struct AccountView: View {
                     } label: {
                         AccountRow(title: "Notificaciones", detail: alertsDetail, symbol: "bell.badge")
                     }
-                    #if os(iOS)
                     NavigationLink {
-                        CalendarSyncView()
+                        CalendarSubscriptionView()
                     } label: {
                         AccountRow(
                             title: "Calendario",
-                            detail: CalendarSync.shared.isEnabled ? "Tus fechas en «\(CalendarSync.shared.calendar?.title ?? "Grade")»" : "Tus fechas en Calendario, Google o Notion",
+                            detail: calendarFeed.isEnabled ? "Suscrito al calendario «Grade»" : "Tus fechas en Calendario, Google u Outlook",
                             symbol: "calendar.badge.plus"
                         )
                     }
-                    #endif
                 } header: {
                     Text("Alertas")
                 } footer: {

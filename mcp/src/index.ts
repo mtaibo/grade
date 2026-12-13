@@ -9,6 +9,14 @@ import {
   handleRevokeToken,
   jsonResponse,
 } from "./channels.ts";
+import {
+  handleCreateFeed,
+  handleDeleteCalendar,
+  handleDeleteSnapshot,
+  handleGetFeed,
+  handlePutCalendar,
+  isFeedPath,
+} from "./calendar.ts";
 import { handleMcp } from "./mcp.ts";
 import {
   handleAuthorizationServerMetadata,
@@ -80,8 +88,20 @@ export async function handleRequest(
   } else if (path.startsWith("/api/tokens/") && request.method === "DELETE") {
     const tokenId = decodeURIComponent(path.slice("/api/tokens/".length));
     response = await handleRevokeToken(request, env.DB, tokenId);
+  } else if (path === "/api/snapshot" && request.method === "DELETE") {
+    response = await handleDeleteSnapshot(request, env.DB);
   } else if (path === "/api/channel" && request.method === "DELETE") {
     response = await handleDeleteChannel(request, env.DB);
+  }
+  // Subscribable calendar
+  else if (path === "/api/calendar" && request.method === "PUT") {
+    response = await handlePutCalendar(request, env.DB, nowMs);
+  } else if (path === "/api/calendar/feed" && request.method === "POST") {
+    response = await handleCreateFeed(request, env.DB);
+  } else if (path === "/api/calendar" && request.method === "DELETE") {
+    response = await handleDeleteCalendar(request, env.DB);
+  } else if (isFeedPath(path) && (request.method === "GET" || request.method === "HEAD")) {
+    response = await handleGetFeed(request, env.DB, path);
   } else {
     response = jsonResponse({ error: "not_found" }, 404);
   }

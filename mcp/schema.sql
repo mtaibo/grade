@@ -5,8 +5,13 @@ CREATE TABLE IF NOT EXISTS channels (
   write_token_hash TEXT NOT NULL UNIQUE,
   snapshot_json TEXT,
   updated_at INTEGER,
-  created_at INTEGER NOT NULL
+  created_at INTEGER NOT NULL,
+  -- The subscribable calendar (see src/calendar.ts); added by migrations/0002_calendar.sql.
+  calendar_ics TEXT,
+  calendar_updated_at INTEGER,
+  calendar_token_hash TEXT
 );
+CREATE UNIQUE INDEX IF NOT EXISTS idx_channels_calendar_token ON channels(calendar_token_hash);
 
 CREATE TABLE IF NOT EXISTS pairing_codes (
   code_hash TEXT PRIMARY KEY,

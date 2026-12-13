@@ -51,39 +51,39 @@ final class AIConnection {
 
     init(library: Library) {
         self.library = library
-        isEnabled = ChannelKeychain.load() != nil
+        isEnabled = ChannelKeychain.load()?.hasAI ?? false
         lastPublished = UserDefaults.standard.object(forKey: "aiLastPublished") as? Date
     }
 
     // MARK: Turning it on and off
 
     func enable() async {
-        guard ChannelKeychain.load() == nil else {
-            isEnabled = true
-            await publishNow()
-            return
-        }
         await run {
-            struct Created: Decodable { let channelId: String; let writeToken: String }
-            let created: Created = try await self.request("POST", "/api/channels", auth: nil)
-            try ChannelKeychain.save(.init(channelID: created.channelId, writeToken: created.writeToken))
+            try await GradeServer.ensureChannel()
+            try ChannelKeychain.update { $0.ai = true }
             self.isEnabled = true
             try await self.publish(force: true)
         }
     }
 
-    /// Deletes the copy on the server, every link and token with it, and forgets the channel.
+    /// Deletes the copy on the server and every link and token with it. The channel itself goes
+    /// too, unless the subscribable calendar still uses it.
     func disable() async {
         await run {
-            if ChannelKeychain.load() != nil {
-                struct Ok: Decodable { let ok: Bool? }
+            if let channel = ChannelKeychain.load() {
                 do {
-                    let _: Ok = try await self.request("DELETE", "/api/channel")
+                    if channel.calendarToken != nil {
+                        try await GradeServer.send("DELETE", "/api/snapshot")
+                        try ChannelKeychain.update { $0.ai = false }
+                    } else {
+                        try await GradeServer.send("DELETE", "/api/channel")
+                        ChannelKeychain.delete()
+                    }
                 } catch AIConnectError.unauthorized {
                     // Already gone on the server (turned off from another device): just forget it.
+                    ChannelKeychain.delete()
                 }
             }
-            ChannelKeychain.delete()
             self.isEnabled = false
             self.tokens = []
             self.lastPublished = nil
@@ -94,7 +94,7 @@ final class AIConnection {
 
     /// Picks up a channel turned on or off from another device (the iCloud Keychain syncs it).
     func refreshState() {
-        let enabled = ChannelKeychain.load() != nil
+        let enabled = ChannelKeychain.load()?.hasAI ?? false
         if enabled != isEnabled {
             isEnabled = enabled
             if !enabled { tokens = [] }
@@ -206,30 +206,11 @@ final class AIConnection {
         }
     }
 
-    private enum Auth { case channel }
-
-    private func request<Response: Decodable>(
-        _ method: String, _ path: String, body: Data? = nil, auth: Auth? = .channel
-    ) async throws -> Response {
-        var request = URLRequest(url: Self.server.appending(path: path))
-        request.httpMethod = method
-        request.timeoutInterval = 30
-        if let body {
-            request.httpBody = body
-            request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        }
-        if auth == .channel {
-            guard let channel = ChannelKeychain.load() else { throw AIConnectError.unauthorized }
-            request.setValue("Bearer \(channel.writeToken)", forHTTPHeaderField: "Authorization")
-        }
-        let (data, response) = try await URLSession.shared.data(for: request)
-        let status = (response as? HTTPURLResponse)?.statusCode ?? 0
-        if status == 401 { throw AIConnectError.unauthorized }
-        guard (200..<300).contains(status) else { throw AIConnectError.server(status) }
-        return try JSONDecoder().decode(Response.self, from: data)
+    private func request<Response: Decodable>(_ method: String, _ path: String, body: Data? = nil) async throws -> Response {
+        try await GradeServer.request(method, path, body: body)
     }
 
-    private static func describe(_ error: Error) -> String {
+    static func describe(_ error: Error) -> String {
         switch error {
         case AIConnectError.server(let status): "El servidor respondió con un error (\(status)). Prueba en un rato."
         case AIConnectError.unauthorized: "La conexión ya no existe. Vuelve a activarla."
@@ -250,6 +231,21 @@ enum ChannelKeychain {
     struct Channel: Codable {
         let channelID: String
         let writeToken: String
+        /// «Conectar con IA» is on. `nil` in channels from before the calendar: those were the AI's.
+        var ai: Bool?
+        /// The subscribable calendar's secret, while it's on.
+        var calendarToken: String?
+        /// What the subscribable calendar leaves out, the same on every device.
+        var calendarFilter: CalendarFilter?
+
+        var hasAI: Bool { ai ?? true }
+    }
+
+    /// Changes the stored channel (there must be one).
+    static func update(_ change: (inout Channel) -> Void) throws {
+        guard var channel = load() else { throw AIConnectError.unauthorized }
+        change(&channel)
+        try save(channel)
     }
 
     private static let service = "com.migueltaibo.grade.ai"
@@ -287,5 +283,52 @@ enum ChannelKeychain {
 
     static func delete() {
         SecItemDelete(base as CFDictionary)
+    }
+}
+
+
+/// Grade's server (mcp.grade.migueltaibo.com): one channel per user, shared by «Conectar con IA»
+/// and the subscribable calendar, with the token that writes to it in the iCloud Keychain.
+enum GradeServer {
+    static let base = URL(string: "https://mcp.grade.migueltaibo.com")!
+
+    /// A channel to write to: the one in the keychain, or a new one.
+    @discardableResult
+    static func ensureChannel() async throws -> ChannelKeychain.Channel {
+        if let channel = ChannelKeychain.load() { return channel }
+        struct Created: Decodable { let channelId: String; let writeToken: String }
+        let created: Created = try await request("POST", "/api/channels", authorized: false)
+        // A new channel starts with nothing on: each feature turns itself on.
+        let channel = ChannelKeychain.Channel(channelID: created.channelId, writeToken: created.writeToken, ai: false)
+        try ChannelKeychain.save(channel)
+        return channel
+    }
+
+    static func request<Response: Decodable>(
+        _ method: String, _ path: String, body: Data? = nil, contentType: String = "application/json",
+        authorized: Bool = true
+    ) async throws -> Response {
+        var request = URLRequest(url: base.appending(path: path))
+        request.httpMethod = method
+        request.timeoutInterval = 30
+        if let body {
+            request.httpBody = body
+            request.setValue(contentType, forHTTPHeaderField: "Content-Type")
+        }
+        if authorized {
+            guard let channel = ChannelKeychain.load() else { throw AIConnectError.unauthorized }
+            request.setValue("Bearer \(channel.writeToken)", forHTTPHeaderField: "Authorization")
+        }
+        let (data, response) = try await URLSession.shared.data(for: request)
+        let status = (response as? HTTPURLResponse)?.statusCode ?? 0
+        if status == 401 { throw AIConnectError.unauthorized }
+        guard (200..<300).contains(status) else { throw AIConnectError.server(status) }
+        return try JSONDecoder().decode(Response.self, from: data)
+    }
+
+    /// For calls whose answer is just «ok».
+    static func send(_ method: String, _ path: String, body: Data? = nil, contentType: String = "application/json") async throws {
+        struct Ok: Decodable { let ok: Bool? }
+        let _: Ok = try await request(method, path, body: body, contentType: contentType)
     }
 }

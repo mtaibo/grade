@@ -635,6 +635,43 @@ describe("grade-mcp worker", () => {
     assert.equal(afterDelete.status, 401);
   });
 
+  it("serves the subscribable calendar by its secret address and keeps it apart from the AI copy", async () => {
+    const env = createTestEnv();
+    const created = await (await req(env, "/api/channels", { method: "POST" })).json() as { writeToken: string };
+    const auth = { Authorization: `Bearer ${created.writeToken}` };
+    const ics = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nX-WR-CALNAME:Grade\r\nEND:VCALENDAR\r\n";
+
+    // Writing needs the channel's token, and only takes a calendar.
+    assert.equal((await req(env, "/api/calendar", { method: "PUT", body: ics })).status, 401);
+    assert.equal((await req(env, "/api/calendar", { method: "PUT", headers: auth, body: "hola" })).status, 400);
+    assert.equal((await req(env, "/api/calendar", { method: "PUT", headers: auth, body: ics })).status, 200);
+
+    const { token } = await (await req(env, "/api/calendar/feed", { method: "POST", headers: auth })).json() as { token: string };
+    assert.match(token, /^grc_/);
+    const feed = await req(env, `/calendar/${token}.ics`);
+    assert.equal(feed.status, 200);
+    assert.equal(feed.headers.get("Content-Type"), "text/calendar; charset=utf-8");
+    assert.equal(await feed.text(), ics);
+    assert.equal((await req(env, `/calendar/${token}`)).status, 200);
+    const etag = feed.headers.get("ETag") ?? "";
+    assert.equal((await req(env, `/calendar/${token}.ics`, { headers: { "If-None-Match": etag } })).status, 304);
+    assert.equal((await req(env, "/calendar/grc_wrongwrongwrongwrongwrong.ics")).status, 404);
+
+    // A new address replaces the old one.
+    const { token: renewed } = await (await req(env, "/api/calendar/feed", { method: "POST", headers: auth })).json() as { token: string };
+    assert.equal((await req(env, `/calendar/${token}.ics`)).status, 404);
+    assert.equal((await req(env, `/calendar/${renewed}.ics`)).status, 200);
+
+    // Turning the AI off leaves the calendar alone.
+    assert.equal((await req(env, "/api/snapshot", { method: "PUT", headers: auth, body: JSON.stringify(sampleSnapshot()) })).status, 200);
+    assert.equal((await req(env, "/api/snapshot", { method: "DELETE", headers: auth })).status, 200);
+    assert.equal((await req(env, `/calendar/${renewed}.ics`)).status, 200);
+
+    // Turning the calendar off: subscribers get nothing.
+    assert.equal((await req(env, "/api/calendar", { method: "DELETE", headers: auth })).status, 200);
+    assert.equal((await req(env, `/calendar/${renewed}.ics`)).status, 404);
+  });
+
   it("rejects expired pairing codes and bad PKCE verifiers", async () => {
     const env = createTestEnv();
     const t0 = new Date("2026-12-11T21:00:00Z");

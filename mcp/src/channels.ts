@@ -315,7 +315,7 @@ function isValidSnapshot(value: unknown): value is AISnapshot {
     obj.study !== null &&
     Array.isArray(obj.courses) &&
     Array.isArray(obj.dates) &&
-    Array.isArray(obj.schedules)
+    (obj.schedules === undefined || Array.isArray(obj.schedules))
   );
 }
 

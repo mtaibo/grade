@@ -62,6 +62,16 @@ struct CalendarEventSpec: Equatable, Identifiable {
     }
 }
 
+/// What the subscribable calendar leaves out: whole kinds and single subjects.
+struct CalendarFilter: Codable, Equatable {
+    var hiddenGroups: Set<String> = []
+    var hiddenSubjects: Set<UUID> = []
+
+    func includes(_ event: CalendarEventSpec) -> Bool {
+        !hiddenGroups.contains(event.group.rawValue) && !(event.recordID.map(hiddenSubjects.contains) ?? false)
+    }
+}
+
 /// The kinds of event Grade puts in calendars, each of which can go to its own calendar.
 enum CalendarGroup: String, CaseIterable, Codable, Identifiable {
     case exams, quizzes, work, other, classes
@@ -131,7 +141,9 @@ extension Library {
 /// An iCalendar file (RFC 5545) with the study's dates: Google Calendar, Notion Calendar, Outlook
 /// or any other calendar can import it.
 enum ICSWriter {
-    static func ics(_ events: [CalendarEventSpec], name: String = "Grade", now: Date = .now) -> String {
+    /// `feed`: for the subscribable calendar, which calendar apps poll: asks them to check every
+    /// hour, and names it «Grade» with the app's colour.
+    static func ics(_ events: [CalendarEventSpec], name: String = "Grade", now: Date = .now, feed: Bool = false, colorHex: String? = nil) -> String {
         var lines = [
             "BEGIN:VCALENDAR",
             "VERSION:2.0",
@@ -140,6 +152,14 @@ enum ICSWriter {
             "METHOD:PUBLISH",
             "X-WR-CALNAME:\(escape(name))",
         ]
+        if feed {
+            lines += [
+                "X-WR-CALDESC:\(escape("Tus fechas y clases de Grade. Se cambian en la app."))",
+                "REFRESH-INTERVAL;VALUE=DURATION:PT1H",
+                "X-PUBLISHED-TTL:PT1H",
+            ]
+            if let colorHex { lines.append("X-APPLE-CALENDAR-COLOR:\(colorHex)") }
+        }
         for event in events {
             lines += [
                 "BEGIN:VEVENT",
@@ -150,6 +170,9 @@ enum ICSWriter {
                 "SUMMARY:\(escape(event.title))",
                 "DESCRIPTION:\(escape(event.notes))",
                 "LOCATION:\(escape(event.location))",
+            ]
+            if let url = event.url { lines.append("URL:\(url.absoluteString)") }
+            lines += [
                 "END:VEVENT",
             ]
         }

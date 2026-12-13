@@ -48,3 +48,29 @@ struct CalendarEventKeyTests {
         #expect(CalendarEventSpec.key(in: nil) == nil)
     }
 }
+
+struct CalendarFeedTests {
+    @Test func theFeedAsksToBeCheckedHourlyAndLinksEachEvent() {
+        var record = AlertsTests.record()
+        record.ordinaryExamDate = AlertsTests.date(day: 25, hour: 9)
+        let events = record.alertableDates.map { CalendarEventSpec(record: record, item: $0) }
+        let feed = ICSWriter.ics(events, name: "Grade", feed: true, colorHex: "#0A84FF")
+        #expect(feed.contains("X-WR-CALNAME:Grade\r\n"))
+        #expect(feed.contains("REFRESH-INTERVAL;VALUE=DURATION:PT1H\r\n"))
+        #expect(feed.contains("X-APPLE-CALENDAR-COLOR:#0A84FF\r\n"))
+        #expect(feed.components(separatedBy: "BEGIN:VEVENT").count - 1 == events.count)
+        #expect(feed.contains("URL:grade://subject/\(record.id.uuidString)?event="))
+        // An export once (not a feed) says nothing about refreshing.
+        #expect(!ICSWriter.ics(events).contains("REFRESH-INTERVAL"))
+    }
+
+    @Test func theFilterLeavesOutKindsAndSubjects() {
+        var record = AlertsTests.record()
+        record.ordinaryExamDate = AlertsTests.date(day: 25, hour: 9)
+        let events = record.alertableDates.map { CalendarEventSpec(record: record, item: $0) }
+        #expect(events.filter(CalendarFilter().includes).count == events.count)
+        let noExams = CalendarFilter(hiddenGroups: [CalendarGroup.exams.rawValue])
+        #expect(events.filter(noExams.includes).allSatisfy { $0.group != .exams })
+        #expect(events.filter(CalendarFilter(hiddenSubjects: [record.id]).includes).isEmpty)
+    }
+}
