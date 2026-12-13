@@ -193,3 +193,28 @@ final class WidgetPublisher {
     }
 }
 #endif
+
+#if os(iOS)
+import BackgroundTasks
+
+/// Keeps alerts, widgets and Calendario going while the app isn't opened: iOS holds only the next
+/// 60 notifications, so with many dates the later ones are only set as the earlier ones go by.
+/// Asked for a few times a day; iOS decides when it actually runs.
+enum DailyRefresh {
+    static let task = "com.migueltaibo.grade.refresh"
+
+    static func schedule() {
+        let request = BGAppRefreshTaskRequest(identifier: task)
+        request.earliestBeginDate = .now.addingTimeInterval(6 * 3_600)
+        try? BGTaskScheduler.shared.submit(request)
+    }
+
+    @MainActor
+    static func run() async {
+        schedule()
+        await AlertScheduler.shared.reschedule()
+        WidgetPublisher.shared.publish()
+        CalendarSync.shared.sync()
+    }
+}
+#endif

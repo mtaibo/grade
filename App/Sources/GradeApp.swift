@@ -93,6 +93,9 @@ struct GradeApp: App {
         .backgroundTask(.appRefresh(CloudSync.backgroundTask)) {
             await cloud.runBackgroundSync()
         }
+        .backgroundTask(.appRefresh(DailyRefresh.task)) {
+            await DailyRefresh.run()
+        }
         #endif
     }
 
@@ -151,6 +154,9 @@ struct GradeApp: App {
                 #endif
             case .background:
                 cloud.syncBeforeSuspension()
+                #if os(iOS)
+                DailyRefresh.schedule()
+                #endif
             default:
                 break
             }

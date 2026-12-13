@@ -5,6 +5,7 @@
 	<key>BGTaskSchedulerPermittedIdentifiers</key>
 	<array>
 		<string>com.migueltaibo.grade.sync</string>
+		<string>com.migueltaibo.grade.refresh</string>
 	</array>
 	<key>NSCalendarsFullAccessUsageDescription</key>
 	<string>Grade añade tus exámenes, controles y entregas al calendario que elijas y los mantiene al día cuando los cambias.</string>
