@@ -553,15 +553,16 @@ private struct OccurrenceSheet: View {
 
                         if isChangingDay {
                             Section("Solo el \(current.day.formatted(.dateTime.day().month(.wide)))") {
-                                DatePicker("Empieza", selection: $start, displayedComponents: [.date, .hourAndMinute])
-                                DatePicker("Termina", selection: $end, in: start..., displayedComponents: [.date, .hourAndMinute])
+                                // The time only: the class stays on its day, so the week and Calendario agree.
+                                DatePicker("Empieza", selection: $start, displayedComponents: .hourAndMinute)
+                                DatePicker("Termina", selection: $end, in: start..., displayedComponents: .hourAndMinute)
                                 TextField("Aula", text: $room)
                                 TextField("Nota (opcional)", text: $note)
                                 Button("Guardar este día") {
                                     let planned = item
                                     let day = occurrence.day
-                                    let plannedStart = Calendar.current.date(byAdding: .minute, value: planned.start, to: day)
-                                    let plannedEnd = Calendar.current.date(byAdding: .minute, value: planned.end, to: day)
+                                    let plannedStart = Calendar.current.date(minutes: planned.start, on: day)
+                                    let plannedEnd = Calendar.current.date(minutes: planned.end, on: day)
                                     var change = schedule.overrides[occurrence.id] ?? ClassOverride()
                                     change.start = start == plannedStart ? nil : start
                                     change.end = end == plannedEnd ? nil : max(end, start)

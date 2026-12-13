@@ -66,15 +66,18 @@ struct ClassSchedule: Codable, Identifiable, Equatable {
     private func occurrence(of item: ScheduledClass, on day: Date, free: FreePeriod?, calendar: Calendar) -> ClassOccurrence {
         let id = "\(item.id.uuidString)/\(Self.dayKey(day, calendar: calendar))"
         let change = overrides[id]
-        let plannedStart = calendar.date(byAdding: .minute, value: item.start, to: day) ?? day
-        let plannedEnd = calendar.date(byAdding: .minute, value: max(item.end, item.start), to: day) ?? day
+        let plannedStart = calendar.date(minutes: item.start, on: day) ?? day
+        let plannedEnd = calendar.date(minutes: max(item.end, item.start), on: day) ?? day
+        let start = change?.start ?? plannedStart
+        // Only the start moved: it keeps its length, so it never ends before it begins.
+        let end = change?.end ?? (change?.start != nil ? start.addingTimeInterval(plannedEnd.timeIntervalSince(plannedStart)) : plannedEnd)
         return ClassOccurrence(
             id: id,
             classID: item.id,
             scheduleID: self.id,
             day: day,
-            start: change?.start ?? plannedStart,
-            end: change?.end ?? plannedEnd,
+            start: start,
+            end: max(end, start),
             room: change?.room ?? item.room,
             isCancelled: change?.isCancelled ?? false,
             freeDay: free?.name,

@@ -429,11 +429,8 @@ extension Binding where Value == Date {
     /// Minutes from midnight as a time of today, for an hour-and-minute picker.
     static func minutesOfDay(_ minutes: Binding<Int>) -> Binding<Date> {
         Binding(
-            get: { Calendar.current.date(byAdding: .minute, value: minutes.wrappedValue, to: Calendar.current.startOfDay(for: .now)) ?? .now },
-            set: { date in
-                let parts = Calendar.current.dateComponents([.hour, .minute], from: date)
-                minutes.wrappedValue = (parts.hour ?? 0) * 60 + (parts.minute ?? 0)
-            }
+            get: { Calendar.current.date(minutes: minutes.wrappedValue, on: .now) ?? .now },
+            set: { minutes.wrappedValue = Calendar.current.minutesOfDay($0) }
         )
     }
 }

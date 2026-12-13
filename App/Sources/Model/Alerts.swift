@@ -33,7 +33,7 @@ enum AlertOffset: Codable, Hashable, Identifiable {
             return date.addingTimeInterval(-Double(max(minutes, 0)) * 60)
         case .daysBefore(let days, let time):
             guard let day = calendar.date(byAdding: .day, value: -max(days, 0), to: calendar.startOfDay(for: date)) else { return nil }
-            return calendar.date(byAdding: .minute, value: min(max(time, 0), 24 * 60 - 1), to: day)
+            return calendar.date(minutes: min(max(time, 0), 24 * 60 - 1), on: day)
         }
     }
 
@@ -268,7 +268,7 @@ enum AlertPlanner {
                 // The grade's not in once the date is over: a nudge to write it down.
                 if preferences.gradeReminder, !item.isGraded,
                    let day = calendar.date(byAdding: .day, value: max(preferences.gradeReminderDays, 0), to: calendar.startOfDay(for: item.date)),
-                   let fire = calendar.date(byAdding: .minute, value: preferences.gradeReminderTime, to: day),
+                   let fire = calendar.date(minutes: preferences.gradeReminderTime, on: day),
                    fire > now, fire > item.date {
                     planned.append(PlannedAlert(
                         id: "alert.\(record.id.uuidString).\(item.key).grade",
@@ -284,7 +284,7 @@ enum AlertPlanner {
 
         if preferences.dailySummary {
             for (day, items) in byDay {
-                guard let fire = calendar.date(byAdding: .minute, value: preferences.dailySummaryTime, to: day), fire > now else { continue }
+                guard let fire = calendar.date(minutes: preferences.dailySummaryTime, on: day), fire > now else { continue }
                 let sorted = items.sorted { $0.date.date < $1.date.date }
                 let lines = sorted.map { "\($0.date.title) (\($0.record.subject.name)) a las \(time($0.date.date, calendar: calendar))" }
                 let single = sorted.count == 1 ? sorted.first : nil
