@@ -14,6 +14,8 @@ struct AISnapshot: Codable, Equatable, Sendable {
     var record: Record
     var courses: [CourseSummary]
     var dates: [DateItem]
+    var activeScheduleID: UUID?
+    var schedules: [Schedule]
     var archives: [ArchiveSummary]
 
     nonisolated static var encoder: JSONEncoder {
@@ -163,6 +165,49 @@ struct AISnapshot: Codable, Equatable, Sendable {
         var isGraded: Bool
     }
 
+    struct Schedule: Codable, Equatable, Sendable, Identifiable {
+        var id: UUID
+        var name: String
+        var startDate: Date
+        var endDate: Date
+        var classes: [ScheduleClass]
+        var freeDays: [FreeDay]
+        var overrides: [ScheduleOverride]
+    }
+
+    struct ScheduleClass: Codable, Equatable, Sendable, Identifiable {
+        var id: UUID
+        var subjectID: UUID?
+        var title: String
+        var label: String
+        /// `Calendar`'s weekday: 1 = Domingo, 2 = Lunes… 7 = Sábado.
+        var weekday: Int
+        var weekdayName: String
+        var startMinutes: Int
+        var endMinutes: Int
+        var timeText: String
+        var room: String
+        var from: Date?
+        var until: Date?
+    }
+
+    struct FreeDay: Codable, Equatable, Sendable {
+        var name: String
+        var start: Date
+        var end: Date
+    }
+
+    struct ScheduleOverride: Codable, Equatable, Sendable {
+        var occurrenceID: String
+        var classTitle: String
+        var day: String
+        var isCancelled: Bool
+        var start: Date?
+        var end: Date?
+        var room: String?
+        var note: String?
+    }
+
     struct ArchiveSummary: Codable, Equatable, Sendable, Identifiable {
         var id: UUID
         var name: String
@@ -262,7 +307,7 @@ extension Library {
         let dates = courses.flatMap { course in
             course.subjects.flatMap { record -> [AISnapshot.DateItem] in
                 let termLabel = record.term.map(degree.termLabel) ?? "Anual"
-                return record.aiDates.map { item in
+                return record.alertableDates.map { item in
                     AISnapshot.DateItem(
                         id: "\(record.id.uuidString)/\(item.key)",
                         subjectID: record.id,
@@ -280,6 +325,57 @@ extension Library {
         }
         .sorted { ($0.date, $0.id) < ($1.date, $1.id) }
 
+        let activeScheduleID = schedule(for: now)?.id
+        let scheduleSnapshots = schedules.map { schedule -> AISnapshot.Schedule in
+            let classTitles = Dictionary(schedule.classes.map { ($0.id.uuidString, title(of: $0)) }) { first, _ in first }
+            let classes = schedule.classes
+                .sorted { ($0.weekday, $0.start, $0.id.uuidString) < ($1.weekday, $1.start, $1.id.uuidString) }
+                .map { item in
+                    AISnapshot.ScheduleClass(
+                        id: item.id,
+                        subjectID: item.subjectID,
+                        title: title(of: item),
+                        label: item.label,
+                        weekday: item.weekday,
+                        weekdayName: Self.weekdayName(item.weekday),
+                        startMinutes: item.start,
+                        endMinutes: item.end,
+                        timeText: item.timeText,
+                        room: item.room,
+                        from: item.from,
+                        until: item.until
+                    )
+                }
+            let freeDays = schedule.freeDays
+                .sorted { $0.start < $1.start }
+                .map { AISnapshot.FreeDay(name: $0.name, start: $0.start, end: $0.end) }
+            let overrides = schedule.overrides
+                .sorted { $0.key < $1.key }
+                .map { key, change -> AISnapshot.ScheduleOverride in
+                    let parts = key.split(separator: "/", maxSplits: 1).map(String.init)
+                    let classTitle = parts.first.flatMap { classTitles[$0] } ?? "Clase"
+                    let day = parts.count > 1 ? parts[1] : ""
+                    return AISnapshot.ScheduleOverride(
+                        occurrenceID: key,
+                        classTitle: classTitle,
+                        day: day,
+                        isCancelled: change.isCancelled,
+                        start: change.start,
+                        end: change.end,
+                        room: change.room,
+                        note: change.note
+                    )
+                }
+            return AISnapshot.Schedule(
+                id: schedule.id,
+                name: schedule.name,
+                startDate: schedule.startDate,
+                endDate: schedule.endDate,
+                classes: classes,
+                freeDays: freeDays,
+                overrides: overrides
+            )
+        }
 
         let archiveSummaries = archives.map { archive -> AISnapshot.ArchiveSummary in
             let archiveRecord = RecordSummary(archive.courses, degree: archive.degree)
@@ -318,6 +414,8 @@ extension Library {
             record: recordSummary,
             courses: courseSummaries,
             dates: dates,
+            activeScheduleID: activeScheduleID,
+            schedules: scheduleSnapshots,
             archives: archiveSummaries
         )
     }
@@ -330,7 +428,7 @@ extension Library {
             session: session.rawValue,
             label: session.label,
             examDate: record.examDate(for: session),
-            examEndDate: nil,
+            examEndDate: record.examEndDate(for: session),
             isNotPresented: progress.isNotPresented,
             worst: progress.worst,
             best: progress.best,
@@ -378,7 +476,7 @@ extension Library {
                 isFinalExam: grade.isFinalExam,
                 category: grade.kind.rawValue,
                 date: grade.date,
-                endDate: nil,
+                endDate: grade.endDate,
                 grade: entry,
                 minimum: grade.minimum.map { describeMinimum($0, siblingNames: siblingNames) },
                 recovery: grade.recovery.map(describeRecovery),
@@ -574,49 +672,5 @@ extension Library {
         let rounded = (value * 100).rounded() / 100
         if rounded == rounded.rounded(), abs(rounded) < 1e9 { return String(Int(rounded)) }
         return String(rounded)
-    }
-}
-
-/// A dated item of a subject for the AI: each sitting's exam and every other dated note of both
-/// sittings' evaluations, once each. Keys match the app's alert keys ("exam.<sitting>",
-/// "grade.<note id or name>"), so an item keeps its id when alerts and calendar sync arrive.
-struct AIDate {
-    let key: String
-    let title: String
-    let date: Date
-    let end: Date? = nil
-    let kind: GradeCategory
-    let isGraded: Bool
-}
-
-extension SubjectRecord {
-    var aiDates: [AIDate] {
-        let trees = [subject.root] + (extraordinaryRoot.map { [$0] } ?? [])
-        var seen: Set<String> = []
-        let notes: [AIDate] = trees.flatMap(\.grades)
-            .filter { $0.isFinalExam != true && $0.date != nil && seen.insert($0.name).inserted }
-            .map { grade in
-                AIDate(
-                    key: "grade.\(grade.id?.uuidString ?? grade.name)",
-                    title: grade.name,
-                    date: grade.date ?? .distantPast,
-                    kind: grade.kind,
-                    isGraded: entries[grade.name] != nil || extraordinaryEntries[grade.name] != nil
-                )
-            }
-        let examTitle = subject.root.examTitle ?? "Examen"
-        let exams: [AIDate] = Convocatoria.allCases.compactMap { session in
-            guard let date = examDate(for: session) else { return nil }
-            let leaves = root(for: session).grades.filter { $0.isFinalExam == true }.map(\.name)
-            let entries = entries(for: session)
-            return AIDate(
-                key: "exam.\(session.rawValue)",
-                title: "\(examTitle) · \(session.label)",
-                date: date,
-                kind: .exam,
-                isGraded: !leaves.isEmpty && leaves.allSatisfy { entries[$0] != nil }
-            )
-        }
-        return (exams + notes).sorted { $0.date < $1.date }
     }
 }

@@ -246,6 +246,45 @@ function sampleSnapshot(): AISnapshot {
         isGraded: false,
       },
     ],
+    activeScheduleID: "33333333-3333-3333-3333-333333333333",
+    schedules: [
+      {
+        id: "33333333-3333-3333-3333-333333333333",
+        name: "1º Cuatrimestre",
+        startDate: "2026-09-07T00:00:00Z",
+        endDate: "2026-12-22T00:00:00Z",
+        classes: [
+          {
+            id: "44444444-4444-4444-4444-444444444444",
+            subjectID: "22222222-2222-2222-2222-222222222222",
+            title: "Estadística",
+            label: "Teoría",
+            weekday: 2,
+            weekdayName: "Lunes",
+            startMinutes: 540,
+            endMinutes: 660,
+            timeText: "9:00 – 11:00",
+            room: "Aula 2.1",
+          },
+          {
+            id: "55555555-5555-5555-5555-555555555555",
+            subjectID: "22222222-2222-2222-2222-222222222222",
+            title: "Estadística",
+            label: "Prácticas",
+            weekday: 4,
+            weekdayName: "Miércoles",
+            startMinutes: 660,
+            endMinutes: 780,
+            timeText: "11:00 – 13:00",
+            room: "Lab 1",
+          },
+        ],
+        freeDays: [
+          { name: "Puente", start: "2026-12-07T00:00:00Z", end: "2026-12-08T00:00:00Z" },
+        ],
+        overrides: [],
+      },
+    ],
     archives: [],
   };
 }
@@ -436,7 +475,7 @@ describe("grade-mcp worker", () => {
     };
     assert.deepEqual(
       listTools.result.tools.map((t) => t.name),
-      ["list_subjects", "get_subject", "upcoming_dates", "get_record"],
+      ["list_subjects", "get_subject", "upcoming_dates", "get_schedule", "get_record"],
     );
 
     // list_subjects filtered by year
@@ -464,6 +503,14 @@ describe("grade-mcp worker", () => {
     const datesData = JSON.parse(datesResp.result.content[0].text);
     assert.equal(datesData.count, 1);
     assert.equal(datesData.dates[0].title, "Entrega Práctica 3");
+
+    // get_schedule filtered by "lunes"
+    const schedResp = await (
+      await mcpCall("tools/call", { name: "get_schedule", arguments: { day: "lunes" } })
+    ).json() as { result: { content: Array<{ text: string }> } };
+    const schedData = JSON.parse(schedResp.result.content[0].text);
+    assert.equal(schedData.schedule.classes.length, 1);
+    assert.equal(schedData.schedule.classes[0].room, "Aula 2.1");
 
     // get_record
     const recResp = await (

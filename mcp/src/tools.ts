@@ -2,6 +2,7 @@ import type {
   AISnapshot,
   DateItem,
   EvaluationNode,
+  ScheduleInfo,
   SittingInfo,
   SubjectItem,
 } from "./types.ts";
@@ -91,6 +92,27 @@ export const TOOL_DEFINITIONS: McpToolDefinition[] = [
     },
   },
   {
+    name: "get_schedule",
+    description:
+      "Get the class timetable (weekly classes, rooms, times, holidays/free days, and single-day overrides).",
+    inputSchema: {
+      type: "object",
+      properties: {
+        schedule: {
+          type: "string",
+          description:
+            "Schedule name or ID. If omitted, returns the currently active schedule.",
+        },
+        day: {
+          type: "string",
+          description:
+            "Filter classes to a specific weekday ('lunes'..'domingo', 'monday'..'sunday', 'hoy'/'today', 'mañana'/'tomorrow', or 1..7 where 1=Sunday, 2=Monday).",
+        },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
     name: "get_record",
     description:
       "Get the overall academic record: weighted average, passed and total credits, completed subjects per year, and optionally archived studies.",
@@ -120,6 +142,8 @@ export function callTool(
       return handleGetSubject(args, snapshot);
     case "upcoming_dates":
       return handleUpcomingDates(args, snapshot, now);
+    case "get_schedule":
+      return handleGetSchedule(args, snapshot, now);
     case "get_record":
       return handleGetRecord(args, snapshot);
     default:
@@ -262,6 +286,75 @@ function handleUpcomingDates(
     windowDays: { past: pastDays, ahead: days },
     count: items.length,
     dates: items,
+  });
+}
+
+function handleGetSchedule(
+  args: Record<string, unknown>,
+  snapshot: AISnapshot,
+  now: Date,
+): McpToolResult {
+  if (!snapshot.schedules.length) {
+    return jsonResult({
+      message: "No class schedules are configured in Grade.",
+      schedules: [],
+    });
+  }
+
+  const query = typeof args.schedule === "string" ? args.schedule.trim() : "";
+  let chosen: ScheduleInfo | undefined;
+  if (query) {
+    const folded = fold(query);
+    chosen =
+      snapshot.schedules.find(
+        (s) => s.id.toLowerCase() === query.toLowerCase() || fold(s.name) === folded,
+      ) ?? snapshot.schedules.find((s) => fold(s.name).includes(folded));
+    if (!chosen) {
+      return errorResult(
+        `Schedule '${query}' not found. Available: ${snapshot.schedules.map((s) => s.name).join(", ")}.`,
+      );
+    }
+  } else {
+    chosen =
+      snapshot.schedules.find((s) => s.id === snapshot.activeScheduleID) ??
+      snapshot.schedules[0];
+  }
+
+  const dayFilter = parseWeekdayFilter(args.day, now);
+  if (args.day !== undefined && dayFilter === null) {
+    return errorResult(
+      `Invalid 'day' value '${String(args.day)}'. Use a weekday name (lunes..domingo / monday..sunday), 'hoy'/'today', 'mañana'/'tomorrow', or 1..7.`,
+    );
+  }
+
+  const classes = dayFilter
+    ? chosen.classes.filter((c) => c.weekday === dayFilter)
+    : chosen.classes;
+
+  return jsonResult({
+    schedule: {
+      id: chosen.id,
+      name: chosen.name,
+      startDate: chosen.startDate,
+      endDate: chosen.endDate,
+      classes: classes.map((c) => ({
+        title: c.title,
+        label: c.label || undefined,
+        weekday: c.weekday,
+        weekdayName: c.weekdayName,
+        time: c.timeText,
+        room: c.room || undefined,
+        from: c.from ?? undefined,
+        until: c.until ?? undefined,
+      })),
+      freeDays: chosen.freeDays,
+      overrides: chosen.overrides,
+    },
+    availableSchedules: snapshot.schedules.map((s) => ({
+      id: s.id,
+      name: s.name,
+      isActive: s.id === snapshot.activeScheduleID,
+    })),
   });
 }
 
@@ -409,6 +502,29 @@ function formatDateItem(item: DateItem, now: Date): Record<string, unknown> {
     isGraded: item.isGraded,
     daysFromNow: diffDays,
   };
+}
+
+function parseWeekdayFilter(raw: unknown, now: Date): number | null | undefined {
+  if (raw === undefined || raw === null || raw === "") return undefined;
+  if (typeof raw === "number") {
+    const n = Math.trunc(raw);
+    return n >= 1 && n <= 7 ? n : null;
+  }
+  if (typeof raw !== "string") return null;
+  const key = fold(raw.trim());
+  const jsToday = now.getUTCDay() + 1; // JS 0=Sun -> Calendar 1=Sun
+  if (key === "hoy" || key === "today") return jsToday;
+  if (key === "manana" || key === "tomorrow") return (jsToday % 7) + 1;
+  const map: Record<string, number> = {
+    domingo: 1, sunday: 1, sun: 1, "1": 1,
+    lunes: 2, monday: 2, mon: 2, "2": 2,
+    martes: 3, tuesday: 3, tue: 3, "3": 3,
+    miercoles: 4, wednesday: 4, wed: 4, "4": 4,
+    jueves: 5, thursday: 5, thu: 5, "5": 5,
+    viernes: 6, friday: 6, fri: 6, "6": 6,
+    sabado: 7, saturday: 7, sat: 7, "7": 7,
+  };
+  return map[key] ?? null;
 }
 
 function fold(text: string): string {

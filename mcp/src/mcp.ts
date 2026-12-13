@@ -96,7 +96,7 @@ async function dispatchOne(
           capabilities: { tools: {} },
           serverInfo: { name: "grade-mcp", version: "1.0.0" },
           instructions:
-            "Read-only access to the user's Grade academic tracker (subjects, precomputed grades, needed exam scores, deadlines, and record).",
+            "Read-only access to the user's Grade academic tracker (subjects, precomputed grades, needed exam scores, deadlines, class schedule, and record).",
         },
       };
     }

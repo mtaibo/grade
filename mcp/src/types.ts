@@ -22,6 +22,8 @@ export interface AISnapshot {
   record: RecordInfo;
   courses: CourseSummary[];
   dates: DateItem[];
+  activeScheduleID?: string | null;
+  schedules: ScheduleInfo[];
   archives: ArchiveSummary[];
 }
 
@@ -145,6 +147,48 @@ export interface DateItem {
   endDate?: string | null;
   kind: "exam" | "quiz" | "work" | "other";
   isGraded: boolean;
+}
+
+export interface ScheduleInfo {
+  id: string;
+  name: string;
+  startDate: string;
+  endDate: string;
+  classes: ScheduleClass[];
+  freeDays: FreeDay[];
+  overrides: ScheduleOverride[];
+}
+
+export interface ScheduleClass {
+  id: string;
+  subjectID?: string | null;
+  title: string;
+  label: string;
+  weekday: number;
+  weekdayName: string;
+  startMinutes: number;
+  endMinutes: number;
+  timeText: string;
+  room: string;
+  from?: string | null;
+  until?: string | null;
+}
+
+export interface FreeDay {
+  name: string;
+  start: string;
+  end: string;
+}
+
+export interface ScheduleOverride {
+  occurrenceID: string;
+  classTitle: string;
+  day: string;
+  isCancelled: boolean;
+  start?: string | null;
+  end?: string | null;
+  room?: string | null;
+  note?: string | null;
 }
 
 export interface ArchiveSummary {

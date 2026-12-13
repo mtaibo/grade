@@ -4,16 +4,6 @@ import Testing
 @testable import AppModel
 
 struct AISnapshotTests {
-    static var calendar: Calendar {
-        var calendar = Calendar(identifier: .gregorian)
-        calendar.timeZone = TimeZone(identifier: "Europe/Madrid")!
-        return calendar
-    }
-
-    static func day(_ month: Int, _ day: Int, hour: Int = 0) -> Date {
-        calendar.date(from: DateComponents(year: 2026, month: month, day: day, hour: hour))!
-    }
-
     @MainActor private static func makeLibrary() -> Library {
         let dir = URL.temporaryDirectory.appending(path: "grade-ai-snapshot-tests-\(UUID().uuidString)")
         return Library(fileURL: dir.appending(path: "library.json"))
@@ -30,7 +20,7 @@ struct AISnapshotTests {
         library.setEntry(GradeEntry(value: 1.5, outOf: 2), forLeaf: "Prácticas de laboratorio", in: statsID, session: .ordinary)
         library.setEntry(GradeEntry(value: 1.6, outOf: 2), forLeaf: "Controles (temas 1 y 2)", in: statsID, session: .ordinary)
         library.setAnnotations("Traer tabla normal", in: statsID)
-        let examDate = Self.day(1, 20)
+        let examDate = ScheduleTests.day(1, 20)
         library.setExamDate(examDate, for: .ordinary, in: statsID)
 
         let ecID = library.addSubject(.estructuraComputadores, year: 1, term: 2)
@@ -39,7 +29,7 @@ struct AISnapshotTests {
         library.setEntry(GradeEntry(value: 7, outOf: 10), forLeaf: "Prueba 2", in: ecID, session: .ordinary)
         library.setEntry(GradeEntry(value: 6, outOf: 10), forLeaf: "Prueba objetiva", in: ecID, session: .ordinary)
 
-        let now = Self.day(1, 10)
+        let now = ScheduleTests.day(1, 10)
         let snapshot = library.aiSnapshot(now: now)
 
         #expect(snapshot.version == AISnapshot.currentVersion)
@@ -105,39 +95,38 @@ struct AISnapshotTests {
             ]
         ))
         let subjectID = library.addSubject(Subject(name: "Sistemas", ectsCredits: 6, root: root), year: 2, term: 3)
-        let snapshot = library.aiSnapshot(now: Self.day(11, 1))
+        let snapshot = library.aiSnapshot(now: ScheduleTests.day(11, 1))
         let subject = try #require(snapshot.courses.flatMap(\.subjects).first { $0.id == subjectID })
         let labs = try #require(subject.ordinary.evaluation.children?.first { $0.name == "Prácticas" })
         #expect(labs.absorbedBy == "Examen final")
         #expect(labs.minimum?.contains("Examen final") == true)
     }
 
-    @MainActor @Test func includesDatesAndArchives() throws {
+    @MainActor @Test func includesDatesSchedulesAndArchives() throws {
         let library = Self.makeLibrary()
-        let archived = Subject(name: "Física", ectsCredits: 6, root: .group(Group(name: "Física", combination: .weightedAverage, children: [
-            WeightedChild(weight: 0.4, node: .grade(Grade(name: "Práctica", category: .work, date: Self.day(11, 20, hour: 23)))),
-            WeightedChild(weight: 0.6, node: .grade(Grade(name: "Examen", isFinalExam: true))),
-        ])))
-        _ = library.addSubject(archived, year: 1, term: 1)
+        let record = AlertsTests.record()
+        _ = library.addSubject(record.subject, year: 1, term: 1)
         library.archiveCurrentStudy()
 
-        let labID = UUID()
-        let current = Subject(name: "Redes", ectsCredits: 6, root: .group(Group(name: "Redes", combination: .weightedAverage, children: [
-            WeightedChild(weight: 0.3, node: .grade(Grade(id: labID, name: "Práctica 1", category: .work, date: Self.day(12, 18, hour: 23)))),
-            WeightedChild(weight: 0.7, node: .grade(Grade(name: "Examen", isFinalExam: true))),
-        ])))
-        let currentID = library.addSubject(current, year: 2, term: 3)
-        library.setExamDate(Self.day(1, 15, hour: 9), for: .ordinary, in: currentID)
-        library.setEntry(GradeEntry(value: 8, outOf: 10), forLeaf: "Práctica 1", in: currentID, session: .ordinary)
+        let currentID = library.addSubject(.estructuraComputadores, year: 2, term: 3)
+        library.setExamDate(ScheduleTests.day(1, 15), for: .ordinary, in: currentID)
 
-        let snapshot = library.aiSnapshot(now: Self.day(12, 10))
-        // Only the current study's dates, sorted, with the app's alert keys as ids.
-        #expect(snapshot.dates.map(\.kind) == ["exam", "work"])
-        #expect(snapshot.dates[0].id == "\(currentID.uuidString)/exam.ordinary")
-        #expect(snapshot.dates[0].title == "Examen · Ordinaria")
-        #expect(snapshot.dates[0].isGraded == false)
-        #expect(snapshot.dates[1].id == "\(currentID.uuidString)/grade.\(labID.uuidString)")
-        #expect(snapshot.dates[1].isGraded == true)
+        var (schedule, algebra) = ScheduleTests.schedule()
+        schedule.setOverride(
+            ClassOverride(isCancelled: true, note: "Festivo local"),
+            for: "\(algebra.id.uuidString)/2026-11-23"
+        )
+        library.saveSchedule(schedule)
+
+        let snapshot = library.aiSnapshot(now: ScheduleTests.day(11, 10))
+        #expect(snapshot.dates.count == 1)
+        #expect(snapshot.dates[0].kind == "exam")
+        #expect(snapshot.activeScheduleID == schedule.id)
+        #expect(snapshot.schedules.count == 1)
+        #expect(snapshot.schedules[0].classes.first?.weekdayName == "Lunes")
+        #expect(snapshot.schedules[0].overrides.first?.classTitle == "Álgebra")
+        #expect(snapshot.schedules[0].overrides.first?.day == "2026-11-23")
+        #expect(snapshot.schedules[0].overrides.first?.isCancelled == true)
         #expect(snapshot.archives.count == 1)
         #expect(snapshot.archives[0].subjectCount == 1)
     }
