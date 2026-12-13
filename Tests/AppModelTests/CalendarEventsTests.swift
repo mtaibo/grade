@@ -29,3 +29,22 @@ struct CalendarEventsTests {
         #expect(ICSWriter.escape("a, b; c\nd") == #"a\, b\; c\nd"#)
     }
 }
+
+struct CalendarEventKeyTests {
+    @Test func eventsCarryTheirKeyInTheirURL() {
+        var record = AlertsTests.record()
+        record.ordinaryExamDate = AlertsTests.date(day: 25, hour: 9)
+        let exam = CalendarEventSpec(record: record, item: record.alertableDates.first { $0.kind == .exam }!)
+        #expect(exam.url?.absoluteString.hasPrefix("grade://subject/\(record.id.uuidString)?event=") == true)
+        #expect(CalendarEventSpec.key(in: exam.url) == exam.id)
+
+        // The links still open what they opened.
+        #expect(exam.url?.host() == "subject")
+        #expect(exam.url?.lastPathComponent == record.id.uuidString)
+
+        // Anything else isn't Grade's.
+        #expect(CalendarEventSpec.key(in: URL(string: "https://example.com/?event=x")) == nil)
+        #expect(CalendarEventSpec.key(in: URL(string: "grade://subject/abc")) == nil)
+        #expect(CalendarEventSpec.key(in: nil) == nil)
+    }
+}

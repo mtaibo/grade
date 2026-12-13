@@ -38,7 +38,28 @@ struct CalendarEventSpec: Equatable, Identifiable {
         recordID = item.subjectID
     }
 
-    var url: URL? { recordID.flatMap { URL(string: "grade://subject/\($0.uuidString)") } ?? URL(string: "grade://schedule") }
+    /// Opens the subject (or the timetable) in Grade, and carries the event's `id`: that's how Grade
+    /// finds its own events again even when Calendario changes their identifier, after a reinstall
+    /// or on a new iPhone, and never mistakes someone else's event for one of its own.
+    var url: URL? {
+        var components = URLComponents()
+        components.scheme = "grade"
+        if let recordID {
+            components.host = "subject"
+            components.path = "/\(recordID.uuidString)"
+        } else {
+            components.host = "schedule"
+        }
+        components.queryItems = [URLQueryItem(name: "event", value: id)]
+        return components.url
+    }
+
+    /// The `id` an event made by Grade carries in its URL; `nil` for any other event.
+    static func key(in url: URL?) -> String? {
+        guard let url, url.scheme == "grade",
+              let items = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems else { return nil }
+        return items.first { $0.name == "event" }?.value
+    }
 }
 
 /// The kinds of event Grade puts in calendars, each of which can go to its own calendar.

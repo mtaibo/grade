@@ -123,7 +123,7 @@ final class CalendarSync {
         }
         guard isAuthorized else { return }
         store.reset()
-        guard let main = calendar ?? makeCalendar(named: "Grade", tint: tint) else { return }
+        guard let main = calendar ?? previousGradeCalendar() ?? makeCalendar(named: "Grade", tint: tint) else { return }
         setMain(main.calendarIdentifier)
         isEnabled = true
         UserDefaults.standard.set(true, forKey: Keys.enabled)
@@ -179,11 +179,32 @@ final class CalendarSync {
         // Kinds left out simply aren't wanted: their events go.
         let specs = library.calendarEvents.compactMap { spec in calendar(for: spec.group).map { (spec, $0) } }
         let wanted = Set(specs.map(\.0.id))
-        // A new event's identifier is only sure once saved for good.
-        var saved: [(id: String, event: EKEvent)] = []
+        // Grade's events where they are now, found by the key in their URL rather than only by the
+        // identifier this device kept: that one can change when iCloud syncs, and it's lost with a
+        // reinstall or a new iPhone. Two events with one key are a duplicate: one goes.
+        var found: [String: EKEvent] = [:]
+        var duplicates: [EKEvent] = []
+        let window = specs.map(\.0.start).min().map { ($0, specs.map(\.0.end).max() ?? $0) }
+        for event in gradeEvents(in: calendarsInUse, from: window?.0, to: window?.1) {
+            guard let key = CalendarEventSpec.key(in: event.url) else { continue }
+            if let first = found[key] {
+                // Keep the one this device knows, if it's one of them.
+                if ids[key] == event.eventIdentifier {
+                    duplicates.append(first)
+                    found[key] = event
+                } else {
+                    duplicates.append(event)
+                }
+            } else {
+                found[key] = event
+            }
+        }
+        var kept: [(id: String, event: EKEvent)] = []
+        var removed: Set<String> = []
         do {
             for (spec, target) in specs {
-                let event = ids[spec.id].flatMap { store.event(withIdentifier: $0) } ?? EKEvent(eventStore: store)
+                let event = found[spec.id] ?? ids[spec.id].flatMap { store.event(withIdentifier: $0) } ?? EKEvent(eventStore: store)
+                kept.append((spec.id, event))
                 guard event.calendar == nil || event.title != spec.title || event.startDate != spec.start || event.endDate != spec.end
                         || event.notes != spec.notes || (event.location ?? "") != spec.location
                         || event.calendar?.calendarIdentifier != target.calendarIdentifier || event.url != spec.url else {
@@ -197,16 +218,20 @@ final class CalendarSync {
                 event.url = spec.url
                 event.calendar = target
                 try store.save(event, span: .thisEvent, commit: false)
-                saved.append((spec.id, event))
             }
+            func remove(_ event: EKEvent) throws {
+                guard let identifier = event.eventIdentifier, removed.insert(identifier).inserted else { return }
+                try store.remove(event, span: .thisEvent, commit: false)
+            }
+            for event in duplicates { try remove(event) }
+            for (key, event) in found where !wanted.contains(key) { try remove(event) }
             for (id, eventID) in ids where !wanted.contains(id) {
-                if let event = store.event(withIdentifier: eventID) {
-                    try store.remove(event, span: .thisEvent, commit: false)
-                }
-                ids[id] = nil
+                if let event = store.event(withIdentifier: eventID) { try remove(event) }
             }
             try store.commit()
-            for (id, event) in saved {
+            // A new event's identifier is only sure once saved for good.
+            ids = [:]
+            for (id, event) in kept {
                 if let eventID = event.eventIdentifier { ids[id] = eventID }
             }
             eventIDs = ids
@@ -217,6 +242,46 @@ final class CalendarSync {
             store.reset()
             lastError = "No se han podido guardar las fechas en el calendario."
         }
+    }
+
+    /// The calendars Grade puts events in: the main one, each kind's and the ones it made.
+    private var calendarsInUse: [EKCalendar] {
+        var seen: Set<String> = []
+        let all = [calendar] + CalendarGroup.allCases.map { calendar(for: $0) } + ownedCalendars.map { Optional($0) }
+        return all.compactMap { $0 }.filter { seen.insert($0.calendarIdentifier).inserted }
+    }
+
+    /// Every event Grade made in those calendars, around the dates it has now (and at least the
+    /// year either side of today, where old ones may linger). Asked a year at a time: Calendario
+    /// only answers for a few years at once.
+    private func gradeEvents(in calendars: [EKCalendar], from first: Date?, to last: Date?) -> [EKEvent] {
+        guard !calendars.isEmpty else { return [] }
+        let now = Date.now
+        let start = min(first ?? now, now).addingTimeInterval(-366 * 86_400)
+        let end = max(last ?? now, now).addingTimeInterval(366 * 86_400)
+        var events: [EKEvent] = []
+        var seen: Set<String> = []
+        var chunkStart = start
+        while chunkStart < end {
+            let chunkEnd = min(chunkStart.addingTimeInterval(365 * 86_400), end)
+            let predicate = store.predicateForEvents(withStart: chunkStart, end: chunkEnd, calendars: calendars)
+            for event in store.events(matching: predicate) where CalendarEventSpec.key(in: event.url) != nil {
+                // An event across two chunks comes back twice: it's still one event.
+                if let identifier = event.eventIdentifier, !seen.insert(identifier).inserted { continue }
+                events.append(event)
+            }
+            chunkStart = chunkEnd
+        }
+        return events
+    }
+
+    /// A «Grade» calendar left from before (a reinstall, a new iPhone restored from iCloud) that
+    /// still has Grade's events: used again, and owned again, instead of making a second one.
+    private func previousGradeCalendar() -> EKCalendar? {
+        let candidates = store.calendars(for: .event).filter { $0.allowsContentModifications && $0.title == "Grade" }
+        guard let calendar = candidates.first(where: { !gradeEvents(in: [$0], from: nil, to: nil).isEmpty }) else { return nil }
+        if !ownedIDs.contains(calendar.calendarIdentifier) { ownedIDs.append(calendar.calendarIdentifier) }
+        return calendar
     }
 
     private func setMain(_ id: String) {
@@ -259,10 +324,13 @@ final class CalendarSync {
 
     private func removeEverything() {
         let owned = Set(ownedIDs)
-        for eventID in eventIDs.values {
-            if let event = store.event(withIdentifier: eventID), !owned.contains(event.calendar.calendarIdentifier) {
-                try? store.remove(event, span: .thisEvent, commit: false)
-            }
+        // In the user's own calendars only Grade's events go; its own calendars go whole below.
+        let known = eventIDs.values.compactMap { store.event(withIdentifier: $0) }
+        let keyed = gradeEvents(in: calendarsInUse.filter { !owned.contains($0.calendarIdentifier) }, from: nil, to: nil)
+        var removed: Set<String> = []
+        for event in known + keyed where !owned.contains(event.calendar.calendarIdentifier) {
+            guard let identifier = event.eventIdentifier, removed.insert(identifier).inserted else { continue }
+            try? store.remove(event, span: .thisEvent, commit: false)
         }
         try? store.commit()
         for calendar in ownedCalendars { try? store.removeCalendar(calendar, commit: true) }
