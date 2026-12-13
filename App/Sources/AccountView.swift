@@ -115,6 +115,11 @@ struct AccountView: View {
                         AccountRow(title: "iCloud", detail: "Sincroniza tus dispositivos", symbol: "icloud")
                     }
                     NavigationLink {
+                        AIConnectView()
+                    } label: {
+                        AccountRow(title: "Conectar con IA", detail: "Claude, ChatGPT y otras IAs leen tus notas", symbol: "sparkles")
+                    }
+                    NavigationLink {
                         BackupView()
                     } label: {
                         AccountRow(title: "Copia de seguridad", detail: "Exportar o importar tus datos", symbol: "externaldrive")
