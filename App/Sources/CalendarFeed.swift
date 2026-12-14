@@ -1,3 +1,4 @@
+import EventKit
 import Foundation
 import Observation
 import SwiftUI
@@ -60,10 +61,31 @@ struct SubscribedCalendar: Codable, Equatable, Identifiable {
 /// user's devices through the iCloud Keychain.
 @MainActor @Observable
 final class CalendarFeed {
+    /// How one subscribable calendar relates to Apple Calendar (or external apps) on this device.
+    enum SubscriptionState: Equatable {
+        case notSubscribed
+        case subscribedApple(verified: Bool)
+        case unsubscribedApple
+        case copiedLink
+    }
+
     private(set) var calendars: [SubscribedCalendar] = []
     private(set) var isWorking = false
     private(set) var error: String?
     private(set) var lastPublished: Date?
+    /// Titles of `.subscription` calendars currently present in Apple Calendar when EventKit full
+    /// access is already granted (never requested here); `nil` when EventKit access isn't granted.
+    private(set) var appleSubscriptionTitles: Set<String>?
+    /// Calendar ids the user explicitly subscribed to on this device via `webcal://`.
+    private(set) var subscribedOnDevice: [String: Double]
+    /// Calendar ids whose HTTPS link the user copied on this device (for Google / Outlook).
+    private(set) var copiedOnDevice: [String: Double]
+
+    private enum Keys {
+        static let lastPublished = "calendarFeedLastPublished"
+        static let subscribed = "calendarFeedSubscribedOnDevice"
+        static let copied = "calendarFeedCopiedOnDevice"
+    }
 
     @ObservationIgnored private let library: Library
     @ObservationIgnored private var publishTask: Task<Void, Never>?
@@ -72,13 +94,59 @@ final class CalendarFeed {
 
     init(library: Library) {
         self.library = library
-        lastPublished = UserDefaults.standard.object(forKey: "calendarFeedLastPublished") as? Date
+        lastPublished = UserDefaults.standard.object(forKey: Keys.lastPublished) as? Date
+        subscribedOnDevice = UserDefaults.standard.dictionary(forKey: Keys.subscribed) as? [String: Double] ?? [:]
+        copiedOnDevice = UserDefaults.standard.dictionary(forKey: Keys.copied) as? [String: Double] ?? [:]
         refreshState()
+        refreshAppleSubscriptions()
     }
 
     var isEnabled: Bool { !calendars.isEmpty }
 
     func calendar(id: String) -> SubscribedCalendar? { calendars.first { $0.id == id } }
+
+    /// Passively checks which subscribed calendars exist in Apple Calendar if permission is already
+    /// granted. Never prompts for Calendar access.
+    func refreshAppleSubscriptions() {
+        guard EKEventStore.authorizationStatus(for: .event) == .fullAccess else {
+            appleSubscriptionTitles = nil
+            return
+        }
+        let store = EKEventStore()
+        let titles = store.calendars(for: .event)
+            .filter { $0.type == .subscription }
+            .map(\.title)
+        appleSubscriptionTitles = Set(titles)
+    }
+
+    func subscriptionState(of calendar: SubscribedCalendar) -> SubscriptionState {
+        if let titles = appleSubscriptionTitles {
+            if titles.contains(where: { $0.caseInsensitiveCompare(calendar.name) == .orderedSame }) {
+                return .subscribedApple(verified: true)
+            }
+            if subscribedOnDevice[calendar.id] != nil { return .unsubscribedApple }
+            if copiedOnDevice[calendar.id] != nil { return .copiedLink }
+            return .notSubscribed
+        }
+        if subscribedOnDevice[calendar.id] != nil { return .subscribedApple(verified: false) }
+        if copiedOnDevice[calendar.id] != nil { return .copiedLink }
+        return .notSubscribed
+    }
+
+    func markSubscribed(_ id: String) {
+        subscribedOnDevice[id] = Date.now.timeIntervalSince1970
+        UserDefaults.standard.set(subscribedOnDevice, forKey: Keys.subscribed)
+    }
+
+    func markUnsubscribed(_ id: String) {
+        subscribedOnDevice[id] = nil
+        UserDefaults.standard.set(subscribedOnDevice, forKey: Keys.subscribed)
+    }
+
+    func markCopied(_ id: String) {
+        copiedOnDevice[id] = Date.now.timeIntervalSince1970
+        UserDefaults.standard.set(copiedOnDevice, forKey: Keys.copied)
+    }
 
     /// The address calendar apps poll (what Google Calendar's «From URL» wants).
     static func feedURL(_ calendar: SubscribedCalendar) -> URL {
@@ -125,6 +193,9 @@ final class CalendarFeed {
             } catch AIConnectError.server(404) {}
             try self.store { $0.removeAll { $0.id == calendar.id } }
             self.lastPublishedICS[calendar.id] = nil
+            self.markUnsubscribed(calendar.id)
+            self.copiedOnDevice[calendar.id] = nil
+            UserDefaults.standard.set(self.copiedOnDevice, forKey: Keys.copied)
             // Nothing left on the channel: it goes too.
             if let channel = ChannelKeychain.load(), !channel.hasAI, !channel.hasCalendars {
                 try? await GradeServer.send("DELETE", "/api/channel")
@@ -141,6 +212,9 @@ final class CalendarFeed {
             try self.store { list in
                 if let index = list.firstIndex(where: { $0.id == calendar.id }) { list[index].token = renewed.token }
             }
+            self.markUnsubscribed(calendar.id)
+            self.copiedOnDevice[calendar.id] = nil
+            UserDefaults.standard.set(self.copiedOnDevice, forKey: Keys.copied)
         }
     }
 
@@ -221,7 +295,7 @@ final class CalendarFeed {
         try await GradeServer.send("PUT", "/api/calendars/\(calendar.id)", body: Data(ics.utf8), contentType: "text/calendar; charset=utf-8")
         lastPublishedICS[calendar.id] = comparable
         lastPublished = .now
-        UserDefaults.standard.set(lastPublished, forKey: "calendarFeedLastPublished")
+        UserDefaults.standard.set(lastPublished, forKey: Keys.lastPublished)
     }
 
     private func run(_ work: () async throws -> Void) async {
@@ -243,24 +317,44 @@ final class CalendarFeed {
 struct CalendarSubscriptionView: View {
     @Environment(CalendarFeed.self) private var feed
     @State private var opened: SubscribedCalendar.ID?
+    #if os(iOS)
+    @State private var isConfirmingDisableSync = false
+    private var sync: CalendarSync { .shared }
+    #endif
 
     var body: some View {
         Form {
+            #if os(iOS)
+            if sync.isEnabled {
+                Section {
+                    Label {
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text("Sincronización directa activada")
+                                .font(.headline)
+                            let target = sync.calendar.map { "«\($0.title)» (\($0.source.title))" } ?? "tu calendario de iCloud"
+                            Text("Grade está escribiendo eventos directamente en \(target) como calendario normal, no como suscripción en «Suscritos».")
+                                .font(.subheadline)
+                                .foregroundStyle(.secondary)
+                        }
+                    } icon: {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .foregroundStyle(.orange)
+                    }
+                    Button("Desactivar y quitar de Calendario", systemImage: "trash", role: .destructive) {
+                        isConfirmingDisableSync = true
+                    }
+                } header: {
+                    Text("Modo anterior activo")
+                } footer: {
+                    Text("Si prefieres usar calendarios suscritos (aparecen en «Suscritos», de solo lectura), desactiva primero la sincronización directa.")
+                }
+            }
+            #endif
+
             Section {
                 ForEach(feed.calendars) { calendar in
                     NavigationLink(value: calendar.id) {
-                        HStack(spacing: 12) {
-                            Circle()
-                                .fill(Color(hex: calendar.colorHex) ?? .accentColor)
-                                .frame(width: 12, height: 12)
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text(calendar.name)
-                                let count = feed.events(of: calendar).count
-                                Text(count == 1 ? "1 evento" : "\(count) eventos")
-                                    .font(.caption)
-                                    .foregroundStyle(.secondary)
-                            }
-                        }
+                        CalendarFeedRow(calendar: calendar, count: feed.events(of: calendar).count, state: feed.subscriptionState(of: calendar))
                     }
                 }
                 Menu {
@@ -276,7 +370,7 @@ struct CalendarSubscriptionView: View {
             } header: {
                 Text("Calendarios para suscribirte")
             } footer: {
-                Text("Cada calendario es de solo lectura y se actualiza solo cuando cambias algo en Grade. Puedes tener uno con todo («Grade») o varios (por ejemplo, horario y exámenes, y trabajos aparte), y en Calendario cada uno tiene su color y se muestra u oculta por separado. Para tenerlos, Grade guarda esas fechas en su servidor, cada calendario en una dirección secreta.")
+                Text("Crear un calendario aquí no añade nada a la app Calendario hasta que entres y pulses «Suscribirse en Calendario». Al suscribirte aparece en la sección «Suscritos» (solo lectura) con su propio color. Si lo borras en Calendario, Grade no vuelve a añadirlo solo.")
             }
 
             if let error = feed.error {
@@ -292,15 +386,15 @@ struct CalendarSubscriptionView: View {
                     CalendarSyncView()
                 } label: {
                     AccountRow(
-                        title: "Añadir al Calendario del iPhone",
-                        detail: CalendarSync.shared.isEnabled ? "Activado" : "Eventos que puedes editar, o un .ics",
+                        title: "Sincronización directa (sin servidor)",
+                        detail: sync.isEnabled ? "Activada · escribe en iCloud" : "Calendario editable en iCloud, o exportar .ics",
                         symbol: "calendar.badge.clock"
                     )
                 }
             } header: {
                 Text("Avanzado")
             } footer: {
-                Text("Escribe los eventos en los calendarios de tu iPhone, sin pasar por el servidor de Grade. O exporta un archivo .ics de una vez.")
+                Text("Modo alternativo que escribe eventos en un calendario normal de tu iPhone (no aparece en «Suscritos»), o exporta un archivo .ics de una vez.")
             }
             #endif
         }
@@ -308,6 +402,12 @@ struct CalendarSubscriptionView: View {
         .navigationTitle("Calendario")
         #if os(iOS)
         .navigationBarTitleDisplayMode(.inline)
+        .confirmationDialog("¿Desactivar la sincronización directa?", isPresented: $isConfirmingDisableSync, titleVisibility: .visible) {
+            Button("Desactivar y borrar calendarios de Grade", role: .destructive) { sync.disable(removing: true) }
+            Button("Desactivar y dejar los eventos") { sync.disable(removing: false) }
+        } message: {
+            Text("Se quitan los calendarios creados por Grade en iCloud y Grade deja de tocar tu calendario del iPhone.")
+        }
         #endif
         .navigationDestination(for: SubscribedCalendar.ID.self) { id in
             SubscribedCalendarView(id: id)
@@ -315,7 +415,53 @@ struct CalendarSubscriptionView: View {
         .navigationDestination(item: $opened) { id in
             SubscribedCalendarView(id: id)
         }
-        .onAppear { feed.refreshState() }
+        .onAppear {
+            feed.refreshState()
+            feed.refreshAppleSubscriptions()
+            #if os(iOS)
+            sync.refreshStatus()
+            #endif
+        }
+    }
+}
+
+private struct CalendarFeedRow: View {
+    let calendar: SubscribedCalendar
+    let count: Int
+    let state: CalendarFeed.SubscriptionState
+
+    private var statusText: String {
+        switch state {
+        case .notSubscribed: "Sin suscribir en este \(Device.name)"
+        case .subscribedApple: "Suscrito · Calendario (Suscritos)"
+        case .unsubscribedApple: "Quitado de Calendario · pulsa para suscribirte"
+        case .copiedLink: "Enlace copiado (Google / Outlook)"
+        }
+    }
+
+    private var statusColor: Color {
+        switch state {
+        case .subscribedApple: .green
+        case .unsubscribedApple: .orange
+        case .notSubscribed, .copiedLink: .secondary
+        }
+    }
+
+    var body: some View {
+        HStack(spacing: 12) {
+            Circle()
+                .fill(Color(hex: calendar.colorHex) ?? .accentColor)
+                .frame(width: 12, height: 12)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(calendar.name)
+                Text(statusText)
+                    .font(.caption)
+                    .foregroundStyle(statusColor)
+                Text(count == 1 ? "1 evento" : "\(count) eventos")
+                    .font(.caption2)
+                    .foregroundStyle(.tertiary)
+            }
+        }
     }
 }
 
@@ -333,7 +479,47 @@ private struct SubscribedCalendarView: View {
 
     var body: some View {
         if let calendar = feed.calendar(id: id) {
+            let state = feed.subscriptionState(of: calendar)
             Form {
+                Section {
+                    statusRow(state)
+                    if let url = CalendarFeed.subscribeURL(calendar) {
+                        Button {
+                            feed.markSubscribed(calendar.id)
+                            openURL(url)
+                        } label: {
+                            Label(
+                                isSubscribedInApple(state) ? "Volver a suscribirse en Calendario" : "Suscribirse en Calendario",
+                                systemImage: "calendar.badge.plus"
+                            )
+                            .fontWeight(.semibold)
+                        }
+                    }
+                    Button {
+                        Pasteboard.copy(CalendarFeed.feedURL(calendar).absoluteString)
+                        feed.markCopied(calendar.id)
+                        copied = true
+                    } label: {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Label(copied ? "Enlace copiado" : "Copiar enlace (Google, Outlook…)", systemImage: copied ? "checkmark" : "link")
+                            Text(CalendarFeed.feedURL(calendar).absoluteString)
+                                .font(.footnote.monospaced())
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                                .truncationMode(.middle)
+                        }
+                    }
+                    if case .subscribedApple(verified: false) = state {
+                        Button("Ya me di de baja en Calendario", role: .destructive) {
+                            feed.markUnsubscribed(calendar.id)
+                        }
+                    }
+                } header: {
+                    Text("Suscripción")
+                } footer: {
+                    Text(subscriptionFooter(state))
+                }
+
                 Section {
                     TextField("Nombre", text: Binding(
                         get: { calendar.name },
@@ -343,31 +529,10 @@ private struct SubscribedCalendarView: View {
                         get: { Color(hex: calendar.colorHex) ?? .accentColor },
                         set: { color in feed.update(id) { $0.colorHex = color.hexString } }
                     ), supportsOpacity: false)
+                } header: {
+                    Text("Aspecto")
                 } footer: {
                     Text("El nombre y el color con que llega a Calendario al suscribirte. Después, el color se cambia también en Calendario.")
-                }
-
-                Section {
-                    if let url = CalendarFeed.subscribeURL(calendar) {
-                        Button("Suscribirse en Calendario", systemImage: "calendar.badge.plus") { openURL(url) }
-                    }
-                    Button {
-                        Pasteboard.copy(CalendarFeed.feedURL(calendar).absoluteString)
-                        copied = true
-                    } label: {
-                        VStack(alignment: .leading, spacing: 2) {
-                            Label(copied ? "Enlace copiado" : "Copiar enlace", systemImage: copied ? "checkmark" : "link")
-                            Text(CalendarFeed.feedURL(calendar).absoluteString)
-                                .font(.footnote.monospaced())
-                                .foregroundStyle(.secondary)
-                                .lineLimit(1)
-                                .truncationMode(.middle)
-                        }
-                    }
-                } header: {
-                    Text("Suscribirse")
-                } footer: {
-                    Text("En el iPhone o el Mac, «Suscribirse en Calendario». En Google Calendar: Otros calendarios → Desde URL, y pega el enlace. Los cambios tardan lo que tarde tu calendario en consultarlo (en el iPhone, Ajustes → Apps → Calendario → Cuentas → Obtener datos).")
                 }
 
                 Section {
@@ -409,6 +574,7 @@ private struct SubscribedCalendarView: View {
             .formStyle(.grouped)
             .navigationTitle(calendar.name)
             .disabled(feed.isWorking)
+            .onAppear { feed.refreshAppleSubscriptions() }
             .confirmationDialog("¿Cambiar el enlace?", isPresented: $isConfirmingRenew, titleVisibility: .visible) {
                 Button("Cambiar el enlace", role: .destructive) { Task { await feed.renewAddress(calendar) } }
             } message: {
@@ -426,6 +592,50 @@ private struct SubscribedCalendarView: View {
             }
         } else {
             ContentUnavailableView("Este calendario ya no está", systemImage: "calendar.badge.exclamationmark")
+        }
+    }
+
+    private func isSubscribedInApple(_ state: CalendarFeed.SubscriptionState) -> Bool {
+        if case .subscribedApple = state { return true }
+        return false
+    }
+
+    @ViewBuilder
+    private func statusRow(_ state: CalendarFeed.SubscriptionState) -> some View {
+        let (title, detail, symbol, color): (String, String, String, Color) = switch state {
+        case .notSubscribed:
+            ("Sin suscribir en este \(Device.name)", "Todavía no aparece en la app Calendario.", "circle.dashed", .secondary)
+        case .subscribedApple(verified: true):
+            ("Suscrito en Calendario", "Aparece en la sección «Suscritos» de Calendario (solo lectura).", "checkmark.circle.fill", .green)
+        case .subscribedApple(verified: false):
+            ("Suscrito en este \(Device.name)", "Aparece en la sección «Suscritos» de Calendario (solo lectura).", "checkmark.circle.fill", .green)
+        case .unsubscribedApple:
+            ("No aparece en Calendario", "Se eliminó de la app Calendario y Grade no volverá a añadirlo.", "calendar.badge.minus", .orange)
+        case .copiedLink:
+            ("Enlace copiado", "Si lo pegaste en Google Calendar u Outlook, aparecerá allí (solo lectura).", "link.circle.fill", .accentColor)
+        }
+        Label {
+            VStack(alignment: .leading, spacing: 2) {
+                Text(title)
+                    .font(.subheadline.weight(.semibold))
+                Text(detail)
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+            }
+        } icon: {
+            Image(systemName: symbol)
+                .foregroundStyle(color)
+        }
+    }
+
+    private func subscriptionFooter(_ state: CalendarFeed.SubscriptionState) -> String {
+        switch state {
+        case .notSubscribed, .unsubscribedApple:
+            "Nada aparece en tu calendario hasta que pulses «Suscribirse en Calendario» (en iPhone o Mac se añadirá en «Suscritos») o pegues el enlace en Google Calendar (Otros calendarios → Desde URL)."
+        case .subscribedApple:
+            "Para dejar de verlo en el iPhone o el Mac, elimina la suscripción desde la app Calendario; Grade no volverá a añadirlo. Los cambios se refrescan según la frecuencia de tu calendario (en iPhone: Ajustes → Apps → Calendario → Cuentas → Obtener datos)."
+        case .copiedLink:
+            "También puedes suscribirte en la app Calendario de Apple pulsando «Suscribirse en Calendario»."
         }
     }
 }

@@ -185,7 +185,17 @@ private struct SlotRow: View {
                 Text("\(ClassType.weekdayName(slot.weekday, short: false)) · \(slot.timeText)")
                     .foregroundStyle(.primary)
                     .monospacedDigit()
-                let details = [slot.room, slot.from.flatMap { $0 > .now ? "desde el \($0.formatted(.dateTime.day().month(.abbreviated)))" : nil }]
+                let dateNote: String? = switch (slot.from, slot.until) {
+                case let (from?, until?):
+                    "\(from.formatted(.dateTime.day().month(.abbreviated))) – \(until.formatted(.dateTime.day().month(.abbreviated)))"
+                case let (from?, nil) where from > .now:
+                    "desde el \(from.formatted(.dateTime.day().month(.abbreviated)))"
+                case let (nil, until?):
+                    "hasta el \(until.formatted(.dateTime.day().month(.abbreviated)))"
+                default:
+                    nil
+                }
+                let details = [slot.room, dateNote]
                     .compactMap { $0 }.filter { !$0.isEmpty }
                 if !details.isEmpty {
                     Text(details.joined(separator: " · "))
@@ -226,6 +236,9 @@ private struct SlotEditor: View {
     @State private var days: Set<Int> = []
     @State private var appliesFromDate = false
     @State private var changeDate = Calendar.current.startOfDay(for: .now)
+    @State private var hasCustomDates = false
+    @State private var fromDate = Calendar.current.startOfDay(for: .now)
+    @State private var untilDate = Calendar.current.startOfDay(for: .now)
     @State private var isConfirmingDelete = false
     @State private var hasLoaded = false
 
@@ -267,6 +280,21 @@ private struct SlotEditor: View {
 
                 Section("Aula") {
                     TextField("Aula (opcional)", text: $draft.room)
+                }
+
+                Section {
+                    Toggle("Solo entre fechas", isOn: $hasCustomDates)
+                    if hasCustomDates {
+                        DatePicker("Desde", selection: $fromDate, in: actions.range, displayedComponents: .date)
+                            .onChange(of: fromDate) { if untilDate < fromDate { untilDate = fromDate } }
+                        DatePicker("Hasta", selection: $untilDate, in: fromDate...actions.range.upperBound, displayedComponents: .date)
+                    }
+                } header: {
+                    Text("Fechas")
+                } footer: {
+                    Text(hasCustomDates
+                         ? "Esta hora solo sale en el horario y el calendario entre estos dos días."
+                         : "Por defecto se repite durante todo el horario.")
                 }
 
                 if hasStarted {
@@ -326,6 +354,8 @@ private struct SlotEditor: View {
         switch target {
         case .new(let label, let template):
             draft.label = label
+            fromDate = actions.range.lowerBound
+            untilDate = actions.range.upperBound
             if let template {
                 draft.start = template.start
                 draft.end = template.end
@@ -333,19 +363,35 @@ private struct SlotEditor: View {
             }
         case .edit(let slot):
             draft = slot
+            if slot.from != nil || slot.until != nil {
+                hasCustomDates = true
+                fromDate = slot.from ?? actions.range.lowerBound
+                untilDate = max(slot.until ?? actions.range.upperBound, fromDate)
+            } else {
+                fromDate = actions.range.lowerBound
+                untilDate = actions.range.upperBound
+            }
         }
     }
 
     private func save() {
+        var item = draft
+        if hasCustomDates {
+            item.from = Calendar.current.startOfDay(for: fromDate)
+            item.until = Calendar.current.startOfDay(for: max(untilDate, fromDate))
+        } else {
+            item.from = nil
+            item.until = nil
+        }
         if isNew {
             actions.add(days.sorted().map { day in
-                var slot = draft
+                var slot = item
                 slot.id = UUID()
                 slot.weekday = day
                 return slot
             })
         } else {
-            actions.update(draft, hasStarted && appliesFromDate ? changeDate : nil)
+            actions.update(item, hasStarted && appliesFromDate ? changeDate : nil)
         }
         dismiss()
     }
@@ -414,6 +460,27 @@ struct SubjectScheduleView: View {
                 }
             } trailing: {
                 if let schedule {
+                    let subjectOverrides = schedule.overrideEntries().filter { entry in
+                        schedule.scheduledClass(id: entry.classID)?.subjectID == recordID
+                    }
+                    if !subjectOverrides.isEmpty {
+                        Section {
+                            ForEach(subjectOverrides) { entry in
+                                if let item = schedule.scheduledClass(id: entry.classID) {
+                                    OverrideRow(entry: entry, item: item, title: library.title(of: item))
+                                        .swipeActions(edge: .trailing) {
+                                            Button("Deshacer", role: .destructive) {
+                                                library.updateSchedule(schedule.id) { $0.setOverride(nil, for: entry.id) }
+                                            }
+                                        }
+                                }
+                            }
+                        } header: {
+                            Text("Cambios de un día")
+                        } footer: {
+                            Text("Desliza para deshacer un cambio, o toca una clase en la pestaña Horario para añadir otro.")
+                        }
+                    }
                     Section {
                         Text("\(schedule.name.isEmpty ? "Horario" : schedule.name): del \(schedule.startDate.formatted(.dateTime.day().month(.wide))) al \(schedule.endDate.formatted(.dateTime.day().month(.wide))). Cámbialo en la pestaña Horario.")
                             .font(.footnote)

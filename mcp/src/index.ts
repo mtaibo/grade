@@ -123,7 +123,7 @@ export async function handleRequest(
 function corsHeaders(): Record<string, string> {
   return {
     "Access-Control-Allow-Origin": "*",
-    "Access-Control-Allow-Methods": "GET, POST, PUT, DELETE, OPTIONS",
+    "Access-Control-Allow-Methods": "GET, HEAD, POST, PUT, DELETE, OPTIONS",
     "Access-Control-Allow-Headers": "Authorization, Content-Type, MCP-Protocol-Version, If-None-Match",
     "Access-Control-Expose-Headers": "ETag, X-Grade-Updated-At, WWW-Authenticate",
   };

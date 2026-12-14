@@ -44,6 +44,40 @@ struct ClassSchedule: Codable, Identifiable, Equatable {
         return String(format: "%04d-%02d-%02d", parts.year ?? 0, parts.month ?? 0, parts.day ?? 0)
     }
 
+    /// Parses "2026-11-23" into start of day in `calendar`.
+    static func day(from key: String, calendar: Calendar = .current) -> Date? {
+        let parts = key.split(separator: "-").compactMap { Int($0) }
+        guard parts.count == 3 else { return nil }
+        return calendar.date(from: DateComponents(year: parts[0], month: parts[1], day: parts[2]))
+    }
+
+    /// One single-day exception resolved back to its class and calendar day, for listing and undoing.
+    struct OverrideEntry: Identifiable, Equatable {
+        let id: String
+        let classID: ScheduledClass.ID
+        let day: Date
+        let dayKey: String
+        let override: ClassOverride
+    }
+
+    /// Every single-day exception whose class still exists, sorted by day and planned start time.
+    func overrideEntries(calendar: Calendar = .current) -> [OverrideEntry] {
+        overrides.compactMap { key, change -> OverrideEntry? in
+            let parts = key.split(separator: "/", maxSplits: 1).map(String.init)
+            guard parts.count == 2,
+                  let classID = UUID(uuidString: parts[0]),
+                  scheduledClass(id: classID) != nil,
+                  let day = Self.day(from: parts[1], calendar: calendar) else { return nil }
+            return OverrideEntry(id: key, classID: classID, day: day, dayKey: parts[1], override: change)
+        }
+        .sorted { lhs, rhs in
+            if lhs.day != rhs.day { return lhs.day < rhs.day }
+            let lhsStart = scheduledClass(id: lhs.classID)?.start ?? 0
+            let rhsStart = scheduledClass(id: rhs.classID)?.start ?? 0
+            return (lhsStart, lhs.id) < (rhsStart, rhs.id)
+        }
+    }
+
     /// Every class between two days (both included), cancelled ones too, in time order.
     func occurrences(from first: Date, through last: Date, calendar: Calendar = .current) -> [ClassOccurrence] {
         let start = max(calendar.startOfDay(for: first), calendar.startOfDay(for: startDate))

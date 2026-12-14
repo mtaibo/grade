@@ -353,6 +353,8 @@ function handleGetSchedule(
     availableSchedules: snapshot.schedules.map((s) => ({
       id: s.id,
       name: s.name,
+      startDate: s.startDate,
+      endDate: s.endDate,
       isActive: s.id === snapshot.activeScheduleID,
     })),
   });

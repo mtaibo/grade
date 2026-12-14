@@ -16,6 +16,7 @@ struct ScheduleView: View {
     @State private var editingSchedule: ClassSchedule?
     @State private var editingClass: ClassEditorTarget?
     @State private var openOccurrence: ClassOccurrence?
+    @State private var isShowingExceptions = false
     @ScaledMetric(relativeTo: .largeTitle) private var titleSize = 40
 
     static func startOfWeek(_ date: Date) -> Date {
@@ -58,6 +59,33 @@ struct ScheduleView: View {
                             .buttonStyle(.glassProminent)
                             .controlSize(.large)
                         }
+                        let exceptionsCount = schedule.overrideEntries().count
+                        if exceptionsCount > 0 {
+                            Button {
+                                isShowingExceptions = true
+                            } label: {
+                                HStack(spacing: 12) {
+                                    Image(systemName: "arrow.triangle.swap")
+                                        .font(.body.weight(.semibold))
+                                        .foregroundStyle(.tint)
+                                        .frame(width: 28)
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        Text("Cambios de un día")
+                                            .font(.subheadline.weight(.semibold))
+                                            .foregroundStyle(.primary)
+                                        Text(exceptionsCount == 1 ? "1 clase cancelada o movida" : "\(exceptionsCount) clases canceladas o movidas")
+                                            .font(.footnote)
+                                            .foregroundStyle(.secondary)
+                                    }
+                                    Spacer()
+                                    Image(systemName: "chevron.right")
+                                        .font(.footnote.weight(.semibold))
+                                        .foregroundStyle(.tertiary)
+                                }
+                                .card(padding: 14)
+                            }
+                            .buttonStyle(.plain)
+                        }
                     } else {
                         Text("Horario")
                             .font(.system(size: titleSize, weight: .bold, design: .rounded))
@@ -87,6 +115,7 @@ struct ScheduleView: View {
                         Menu {
                             Button("Añadir clase", systemImage: "plus") { editingClass = .new(scheduleID: schedule.id) }
                             Button("Editar horario", systemImage: "slider.horizontal.3") { editingSchedule = schedule }
+                            Button("Cambios de un día", systemImage: "arrow.triangle.swap") { isShowingExceptions = true }
                             Divider()
                             if library.schedules.count > 1 {
                                 Picker(selection: Binding(get: { schedule.id }, set: { id in
@@ -104,14 +133,12 @@ struct ScheduleView: View {
                             Button("Nuevo horario", systemImage: "rectangle.stack.badge.plus") {
                                 editingSchedule = ScheduleView.newSchedule(degree: library.degree, after: library.schedules.last)
                             }
-                            #if os(iOS)
                             Divider()
                             NavigationLink {
-                                CalendarSyncView()
+                                CalendarSubscriptionView()
                             } label: {
                                 Label("Calendario", systemImage: "calendar.badge.plus")
                             }
-                            #endif
                         } label: {
                             Image(systemName: "ellipsis")
                         }
@@ -143,6 +170,19 @@ struct ScheduleView: View {
                 }
                 .presentationDetents([.medium, .large])
             }
+            .sheet(isPresented: $isShowingExceptions) {
+                if let schedule {
+                    ScheduleExceptionsView(scheduleID: schedule.id) { occurrence in
+                        isShowingExceptions = false
+                        jump(to: occurrence.day)
+                        Task {
+                            try? await Task.sleep(for: .milliseconds(350))
+                            openOccurrence = occurrence
+                        }
+                    }
+                    .macSheetSize()
+                }
+            }
             .onChange(of: isCurrentTab) {
                 guard !isCurrentTab else { return }
                 weekStart = Self.startOfWeek(.now)
@@ -156,9 +196,19 @@ struct ScheduleView: View {
             Text("Horario")
                 .font(.system(size: titleSize, weight: .bold, design: .rounded))
                 .accessibilityAddTraits(.isHeader)
-            Text("\(schedule.name.isEmpty ? "Horario" : schedule.name) · \(schedule.startDate.formatted(.dateTime.day().month(.abbreviated))) – \(schedule.endDate.formatted(.dateTime.day().month(.abbreviated)))")
+            Button {
+                editingSchedule = schedule
+            } label: {
+                HStack(spacing: 4) {
+                    Text("\(schedule.name.isEmpty ? "Horario" : schedule.name) · \(schedule.startDate.formatted(.dateTime.day().month(.abbreviated))) – \(schedule.endDate.formatted(.dateTime.day().month(.abbreviated)))")
+                    Image(systemName: "chevron.right")
+                        .font(.caption2.weight(.semibold))
+                }
                 .font(.subheadline)
                 .foregroundStyle(.secondary)
+            }
+            .buttonStyle(.plain)
+            .accessibilityHint("Cambiar el nombre, las fechas o los días sin clase del horario")
         }
         .padding(.leading, 4)
     }
@@ -528,11 +578,21 @@ private struct OccurrenceSheet: View {
                     }
 
                     if current.freeDay == nil {
+                        let hasOverride = schedule.overrides[occurrence.id] != nil
                         Section {
                             if current.isCancelled {
                                 Button("Recuperar la clase", systemImage: "arrow.uturn.backward") {
                                     setOverride(nil)
                                 }
+                                TextField("Motivo (opcional)", text: Binding(
+                                    get: { current.note },
+                                    set: { text in
+                                        var change = schedule.overrides[occurrence.id] ?? ClassOverride(isCancelled: true)
+                                        change.isCancelled = true
+                                        change.note = text.trimmingCharacters(in: .whitespaces).isEmpty ? nil : text
+                                        setOverride(change)
+                                    }
+                                ))
                             } else {
                                 Button("No hay clase este día", systemImage: "xmark.circle", role: .destructive) {
                                     var change = schedule.overrides[occurrence.id] ?? ClassOverride()
@@ -546,6 +606,12 @@ private struct OccurrenceSheet: View {
                                 room = current.room
                                 note = current.note
                                 withAnimation { isChangingDay.toggle() }
+                            }
+                            if hasOverride && !current.isCancelled {
+                                Button("Dejarla como siempre", systemImage: "arrow.uturn.backward", role: .destructive) {
+                                    setOverride(nil)
+                                    withAnimation { isChangingDay = false }
+                                }
                             }
                         } footer: {
                             Text("Por ejemplo, si falta el profesor o la clase cambia de hora o de aula. Las demás semanas no cambian.")
@@ -564,18 +630,13 @@ private struct OccurrenceSheet: View {
                                     let plannedStart = Calendar.current.date(minutes: planned.start, on: day)
                                     let plannedEnd = Calendar.current.date(minutes: planned.end, on: day)
                                     var change = schedule.overrides[occurrence.id] ?? ClassOverride()
+                                    change.isCancelled = false
                                     change.start = start == plannedStart ? nil : start
                                     change.end = end == plannedEnd ? nil : max(end, start)
                                     change.room = room == planned.room ? nil : room
-                                    change.note = note.isEmpty ? nil : note
+                                    change.note = note.trimmingCharacters(in: .whitespaces).isEmpty ? nil : note
                                     setOverride(change)
                                     withAnimation { isChangingDay = false }
-                                }
-                                if schedule.overrides[occurrence.id] != nil {
-                                    Button("Dejarla como siempre", role: .destructive) {
-                                        setOverride(nil)
-                                        withAnimation { isChangingDay = false }
-                                    }
                                 }
                             }
                         }
@@ -636,6 +697,9 @@ private struct ClassEditor: View {
     @State private var original: ScheduledClass?
     @State private var appliesFromDate = false
     @State private var changeDate = Calendar.current.startOfDay(for: .now)
+    @State private var hasCustomDates = false
+    @State private var fromDate = Calendar.current.startOfDay(for: .now)
+    @State private var untilDate = Calendar.current.startOfDay(for: .now)
     @State private var isConfirmingDelete = false
     @State private var hasLoaded = false
 
@@ -714,6 +778,24 @@ private struct ClassEditor: View {
                     TextField("Aula", text: $draft.room)
                 }
 
+                if let schedule {
+                    let bounds = schedule.startDate...max(schedule.endDate, schedule.startDate)
+                    Section {
+                        Toggle("Solo entre fechas", isOn: $hasCustomDates)
+                        if hasCustomDates {
+                            DatePicker("Desde", selection: $fromDate, in: bounds, displayedComponents: .date)
+                                .onChange(of: fromDate) { if untilDate < fromDate { untilDate = fromDate } }
+                            DatePicker("Hasta", selection: $untilDate, in: fromDate...bounds.upperBound, displayedComponents: .date)
+                        }
+                    } header: {
+                        Text("Fechas")
+                    } footer: {
+                        Text(hasCustomDates
+                             ? "Esta clase solo sale en el horario y el calendario entre estos dos días."
+                             : "Por defecto se repite durante todo el horario (\(schedule.startDate.formatted(.dateTime.day().month(.abbreviated))) – \(schedule.endDate.formatted(.dateTime.day().month(.abbreviated)))).")
+                    }
+                }
+
                 if original != nil, hasStarted {
                     Section {
                         Picker("Aplicar", selection: $appliesFromDate) {
@@ -771,14 +853,37 @@ private struct ClassEditor: View {
             draft = item
             original = item
             if let day { changeDate = max(Calendar.current.startOfDay(for: day), Calendar.current.startOfDay(for: .now)) }
-        } else if let first = subjects.first(where: { record in !(schedule?.classes.contains { $0.subjectID == record.id } ?? false) }) {
-            draft.subjectID = first.id
+            if item.from != nil || item.until != nil {
+                hasCustomDates = true
+                fromDate = item.from ?? schedule?.startDate ?? Calendar.current.startOfDay(for: .now)
+                untilDate = max(item.until ?? schedule?.endDate ?? fromDate, fromDate)
+            } else if let schedule {
+                fromDate = schedule.startDate
+                untilDate = max(schedule.endDate, schedule.startDate)
+            }
+        } else {
+            if let schedule {
+                fromDate = schedule.startDate
+                untilDate = max(schedule.endDate, schedule.startDate)
+            }
+            if let first = subjects.first(where: { record in !(schedule?.classes.contains { $0.subjectID == record.id } ?? false) }) {
+                draft.subjectID = first.id
+            }
         }
     }
 
     private func save() {
         var item = draft
         if let id = item.subjectID, let record = library.record(id: id) { item.title = record.subject.name }
+        if hasCustomDates {
+            let start = Calendar.current.startOfDay(for: fromDate)
+            let end = Calendar.current.startOfDay(for: max(untilDate, fromDate))
+            item.from = start
+            item.until = end
+        } else {
+            item.from = nil
+            item.until = nil
+        }
         library.updateSchedule(target.scheduleID) { schedule in
             if original != nil, hasStarted, appliesFromDate {
                 schedule.change(item, from: changeDate)
@@ -863,6 +968,25 @@ private struct ScheduleEditor: View {
                 } footer: {
                     Text("Festivos, puentes o vacaciones: esos días no sale ninguna clase, tampoco en el calendario.")
                 }
+                let entries = draft.overrideEntries()
+                if !entries.isEmpty {
+                    Section {
+                        ForEach(entries) { entry in
+                            if let item = draft.scheduledClass(id: entry.classID) {
+                                OverrideRow(entry: entry, item: item, title: library.title(of: item))
+                            }
+                        }
+                        .onDelete { indexes in
+                            for index in indexes {
+                                draft.setOverride(nil, for: entries[index].id)
+                            }
+                        }
+                    } header: {
+                        Text("Cambios de un día")
+                    } footer: {
+                        Text("Clases canceladas o cambiadas solo un día. Desliza para deshacer un cambio.")
+                    }
+                }
                 if !isNew {
                     Section {
                         Button("Eliminar horario", role: .destructive) { isConfirmingDelete = true }
@@ -942,5 +1066,158 @@ private struct FreePeriodEditor: View {
             }
         }
         .presentationDetents([.medium])
+    }
+}
+
+// MARK: - Single-day exceptions
+
+/// One row describing a single-day class exception (cancelled or moved time/room), reused in
+/// `ScheduleExceptionsView`, `ScheduleEditor` and `SubjectScheduleView`.
+struct OverrideRow: View {
+    let entry: ClassSchedule.OverrideEntry
+    let item: ScheduledClass
+    let title: String
+
+    private var summary: String {
+        if entry.override.isCancelled {
+            return "Cancelada"
+        }
+        var parts: [String] = []
+        if entry.override.start != nil || entry.override.end != nil {
+            let start = entry.override.start ?? Calendar.current.date(minutes: item.start, on: entry.day) ?? entry.day
+            let plannedEnd = Calendar.current.date(minutes: max(item.end, item.start), on: entry.day) ?? entry.day
+            let plannedStart = Calendar.current.date(minutes: item.start, on: entry.day) ?? entry.day
+            let end = entry.override.end ?? (entry.override.start != nil ? start.addingTimeInterval(plannedEnd.timeIntervalSince(plannedStart)) : plannedEnd)
+            parts.append("\(start.formatted(date: .omitted, time: .shortened)) – \(end.formatted(date: .omitted, time: .shortened))")
+        }
+        if let room = entry.override.room, !room.isEmpty {
+            parts.append(room)
+        }
+        return parts.isEmpty ? "Cambiada" : parts.joined(separator: " · ")
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 3) {
+            HStack(spacing: 6) {
+                Text(item.label.isEmpty ? title : "\(title) · \(item.label)")
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(.primary)
+                Spacer(minLength: 8)
+                Text(entry.day.formatted(.dateTime.weekday(.abbreviated).day().month(.abbreviated)))
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+            }
+            HStack(spacing: 6) {
+                Image(systemName: entry.override.isCancelled ? "xmark.circle.fill" : "arrow.triangle.swap")
+                    .font(.caption)
+                Text(summary)
+                    .font(.footnote.weight(.medium))
+            }
+            .foregroundStyle(entry.override.isCancelled ? AnyShapeStyle(.red) : AnyShapeStyle(.tint))
+            if let note = entry.override.note, !note.isEmpty {
+                Text(note)
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+            }
+        }
+        .padding(.vertical, 2)
+    }
+}
+
+/// Every single-day exception in a timetable, with one-tap jump to edit and swipe/button to undo.
+private struct ScheduleExceptionsView: View {
+    let scheduleID: ClassSchedule.ID
+    let onOpen: (ClassOccurrence) -> Void
+
+    @Environment(Library.self) private var library
+    @Environment(\.dismiss) private var dismiss
+    @State private var isConfirmingClearAll = false
+
+    private var schedule: ClassSchedule? { library.schedules.first { $0.id == scheduleID } }
+
+    var body: some View {
+        NavigationStack {
+            if let schedule {
+                let entries = schedule.overrideEntries()
+                let today = Calendar.current.startOfDay(for: .now)
+                let upcoming = entries.filter { $0.day >= today }
+                let past = entries.filter { $0.day < today }
+                Group {
+                    if entries.isEmpty {
+                        ContentUnavailableView(
+                            "Sin cambios de un día",
+                            systemImage: "arrow.triangle.swap",
+                            description: Text("Toca cualquier clase en el horario para cancelarla o cambiarla de hora o aula solo ese día.")
+                        )
+                    } else {
+                        Form {
+                            if !upcoming.isEmpty {
+                                Section(past.isEmpty ? "Excepciones" : "Próximos") {
+                                    rows(upcoming, in: schedule)
+                                }
+                            }
+                            if !past.isEmpty {
+                                Section("Pasados") {
+                                    rows(past.reversed(), in: schedule)
+                                }
+                            }
+                            if entries.count > 1 {
+                                Section {
+                                    Button("Deshacer todos los cambios", role: .destructive) {
+                                        isConfirmingClearAll = true
+                                    }
+                                }
+                            }
+                        }
+                        .formStyle(.grouped)
+                    }
+                }
+                .navigationTitle("Cambios de un día")
+                .navigationBarTitleDisplayMode(.inline)
+                .toolbar {
+                    ToolbarItem(placement: .cancellationAction) {
+                        Button(role: .close) { dismiss() }
+                    }
+                }
+                .confirmationDialog("¿Deshacer todos los cambios de un día?", isPresented: $isConfirmingClearAll, titleVisibility: .visible) {
+                    Button("Deshacer todos", role: .destructive) {
+                        library.updateSchedule(scheduleID) { $0.overrides.removeAll() }
+                    }
+                } message: {
+                    Text("Todas las clases canceladas o movidas volverán a su horario normal.")
+                }
+            } else {
+                ContentUnavailableView("Este horario ya no está", systemImage: "clock.badge.xmark")
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func rows(_ entries: [ClassSchedule.OverrideEntry], in schedule: ClassSchedule) -> some View {
+        ForEach(entries) { entry in
+            if let item = schedule.scheduledClass(id: entry.classID) {
+                Button {
+                    if let occurrence = schedule.occurrences(from: entry.day, through: entry.day).first(where: { $0.id == entry.id }) {
+                        onOpen(occurrence)
+                    }
+                } label: {
+                    OverrideRow(entry: entry, item: item, title: library.title(of: item))
+                        .contentShape(.rect)
+                }
+                .buttonStyle(.plain)
+                .swipeActions(edge: .trailing) {
+                    Button("Deshacer", role: .destructive) { undo(entry.id) }
+                }
+                .contextMenu {
+                    Button("Deshacer cambio", systemImage: "arrow.uturn.backward", role: .destructive) {
+                        undo(entry.id)
+                    }
+                }
+            }
+        }
+    }
+
+    private func undo(_ id: String) {
+        library.updateSchedule(scheduleID) { $0.setOverride(nil, for: id) }
     }
 }

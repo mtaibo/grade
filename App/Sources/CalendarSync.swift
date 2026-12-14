@@ -165,16 +165,24 @@ final class CalendarSync {
         refreshStatus()
         guard isEnabled, isAuthorized, let library, !library.isWaitingForFile else { return }
         guard calendar != nil else {
-            // The main one was deleted in Calendario: a «Grade» one comes back, someone else's isn't guessed at.
-            if ownsMainCalendar, let made = makeCalendar(named: "Grade", tint: .blue) {
-                setMain(made.calendarIdentifier)
-                sync()
-            } else {
-                disable(removing: false)
-                lastError = "El calendario elegido ya no está. Elige otro."
-            }
+            // The user deleted the calendar in Apple Calendar: respect that and turn sync off
+            // instead of silently recreating it.
+            disable(removing: false)
             return
         }
+        // If the user deleted a per-kind calendar that Grade owned, stop writing that kind
+        // rather than recreating it or dumping its events into the main calendar.
+        var removedOwned = false
+        for group in CalendarGroup.allCases {
+            if case .calendar(let id) = destination(of: group),
+               store.calendar(withIdentifier: id) == nil,
+               ownedIDs.contains(id) {
+                destinations[group.rawValue] = "none"
+                ownedIDs.removeAll { $0 == id }
+                removedOwned = true
+            }
+        }
+        if removedOwned { store.reset() }
         var ids = eventIDs
         // Kinds left out simply aren't wanted: their events go.
         let specs = library.calendarEvents.compactMap { spec in calendar(for: spec.group).map { (spec, $0) } }
@@ -374,10 +382,10 @@ struct CalendarSyncView: View {
                 Toggle(isOn: Binding(get: { sync.isEnabled }, set: { on in
                     if on { Task { await sync.enable(tint: accent) } } else { isConfirmingOff = true }
                 })) {
-                    AccountRow(title: "Añadir al Calendario", detail: summary, symbol: "calendar.badge.plus")
+                    AccountRow(title: "Escribir en iCloud", detail: summary, symbol: "calendar.badge.plus")
                 }
             } footer: {
-                Text("Tus exámenes, controles, entregas y clases aparecen en la app Calendario, y se mueven o desaparecen cuando los cambias en Grade. Solo toca los eventos que crea él.")
+                Text("Modo alternativo sin servidor: crea un calendario normal editable en tu cuenta de iCloud (no aparece en «Suscritos»). Para usar calendarios suscritos de solo lectura, deja esto desactivado y usa «Calendarios para suscribirte». Si borras el calendario desde la app Calendario, esta sincronización se desactiva sola.")
             }
 
             if sync.status == .denied || sync.status == .restricted || sync.status == .writeOnly {
@@ -441,11 +449,11 @@ struct CalendarSyncView: View {
                 Text("Una copia de tus fechas y clases de ahora. No se actualiza: si cambias algo, tendrás que exportarla otra vez.")
             }
         }
-        .navigationTitle("Calendario")
+        .navigationTitle("Sincronización directa")
         .navigationBarTitleDisplayMode(.inline)
         .onAppear {
             sync.refreshStatus()
-            sync.sync()
+            if sync.isEnabled { sync.sync() }
         }
         .confirmationDialog("¿Quitar tus fechas del Calendario?", isPresented: $isConfirmingOff, titleVisibility: .visible) {
             Button("Quitar las fechas", role: .destructive) { sync.disable(removing: true) }

@@ -166,6 +166,7 @@ struct GradeApp: App {
                 ai.publishIfStale()
                 Task { await ai.checkForChanges() }
                 calendarFeed.publishIfStale()
+                calendarFeed.refreshAppleSubscriptions()
                 // Dates go by and settings change outside the app: both worked out again.
                 AlertScheduler.shared.noteChange()
                 #if os(iOS)

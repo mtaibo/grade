@@ -475,7 +475,7 @@ describe("grade-mcp worker", () => {
     };
     assert.deepEqual(
       listTools.result.tools.map((t) => t.name),
-      ["list_subjects", "get_subject", "upcoming_dates", "get_schedule", "get_record", "set_grade", "set_date", "set_notes", "add_subject", "add_class", "change_class", "remove_class", "list_changes"],
+      ["list_subjects", "get_subject", "upcoming_dates", "get_schedule", "get_record", "set_grade", "set_date", "set_notes", "add_subject", "set_schedule", "add_class", "change_class", "remove_class", "list_changes"],
     );
 
     // list_subjects filtered by year
@@ -703,7 +703,7 @@ describe("grade-mcp worker", () => {
       headers: { Authorization: `Bearer ${token.token}`, "Content-Type": "application/json" },
       body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" }),
     })).json() as { result: { tools: Array<{ name: string }> } };
-    for (const name of ["set_grade", "set_date", "set_notes", "add_subject", "add_class", "change_class", "remove_class", "list_changes"]) {
+    for (const name of ["set_grade", "set_date", "set_notes", "add_subject", "set_schedule", "add_class", "change_class", "remove_class", "list_changes"]) {
       assert.ok(tools.result.tools.some((t) => t.name === name), name);
     }
 
@@ -746,6 +746,97 @@ describe("grade-mcp worker", () => {
     const locked = { ...sampleSnapshot(), allowsChanges: false };
     await req(env, "/api/snapshot", { method: "PUT", headers: auth, body: JSON.stringify(locked) });
     assert.equal((await call("set_notes", { subject: subject.name, text: "x" })).isError, true);
+  });
+
+  it("validates and queues schedule validity windows, class bounds and exception controls", async () => {
+    const env = createTestEnv();
+    const created = await (await req(env, "/api/channels", { method: "POST" })).json() as { writeToken: string };
+    const auth = { Authorization: `Bearer ${created.writeToken}` };
+    await req(env, "/api/snapshot", { method: "PUT", headers: auth, body: JSON.stringify(sampleSnapshot()) });
+    const token = await (await req(env, "/api/tokens", { method: "POST", headers: auth, body: JSON.stringify({ name: "Brain" }) })).json() as { token: string };
+    const call = async (name: string, args: Record<string, unknown>) => {
+      const res = await req(env, "/mcp", {
+        method: "POST",
+        headers: { Authorization: `Bearer ${token.token}`, "Content-Type": "application/json" },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name, arguments: args } }),
+      });
+      return (await res.json() as { result: { content: Array<{ text: string }>; isError?: boolean } }).result;
+    };
+
+    // Invalid dates or inverted windows rejected.
+    assert.equal((await call("set_schedule", { start_date: "2026-12-20", end_date: "2026-09-07" })).isError, true);
+    assert.equal((await call("set_schedule", { start_date: "2026-02-30", end_date: "2026-05-01" })).isError, true);
+    assert.equal((await call("set_schedule", { create: true, name: "Q4" })).isError, true);
+    assert.equal((await call("add_class", { subject: "Estadística", weekday: "lunes", start: "10:00", end: "11:00", from: "2026-12-20", until: "2026-09-07" })).isError, true);
+
+    // Update active schedule window + free days.
+    const updateSched = await call("set_schedule", {
+      name: "Q3",
+      start_date: "2026-09-07",
+      end_date: "2026-12-20",
+      free_days: [{ name: "Constitución", start: "2026-12-06", end: "2026-12-08" }],
+    });
+    assert.equal(updateSched.isError, undefined);
+
+    // Create a new schedule explicitly.
+    const newSched = await call("set_schedule", {
+      create: true,
+      name: "2º Cuatrimestre",
+      start_date: "2027-01-25",
+      end_date: "2027-05-14",
+    });
+    assert.equal(newSched.isError, undefined);
+
+    // Add class with explicit from/until bounds and schedule target.
+    const boundedClass = await call("add_class", {
+      subject: "Estadística",
+      weekday: "martes",
+      start: "12:30",
+      end: "14:30",
+      room: "L.0.3",
+      type: "Prácticas",
+      schedule: "1º Cuatrimestre",
+      from: "2026-09-07",
+      until: "2026-12-20",
+    });
+    assert.equal(boundedClass.isError, undefined);
+
+    // Change class with disambiguation and tri-state cancelled=false / reset=true.
+    const uncancel = await call("change_class", {
+      subject: "Estadística",
+      date: "2026-12-15",
+      type: "Prácticas",
+      original_start: "12:30",
+      cancelled: false,
+      note: "Defensa P3",
+    });
+    assert.equal(uncancel.isError, undefined);
+    const reset = await call("change_class", {
+      subject: "Estadística",
+      date: "2026-12-15",
+      reset: true,
+    });
+    assert.equal(reset.isError, undefined);
+
+    const pending = await (await req(env, "/api/operations", { headers: auth })).json() as {
+      operations: Array<{ tool: string; args: Record<string, unknown> }>;
+    };
+    assert.deepEqual(pending.operations.map((o) => o.tool), [
+      "set_schedule", "set_schedule", "add_class", "change_class", "change_class",
+    ]);
+    assert.equal(pending.operations[0].args.scheduleID, "33333333-3333-3333-3333-333333333333");
+    assert.equal(pending.operations[0].args.startDate, "2026-09-07");
+    assert.equal(pending.operations[0].args.endDate, "2026-12-20");
+    assert.equal((pending.operations[0].args.freeDays as unknown[]).length, 1);
+    assert.equal(pending.operations[1].args.create, true);
+    assert.equal(pending.operations[1].args.scheduleID, null);
+    assert.equal(pending.operations[2].args.from, "2026-09-07");
+    assert.equal(pending.operations[2].args.until, "2026-12-20");
+    assert.equal(pending.operations[2].args.scheduleID, "33333333-3333-3333-3333-333333333333");
+    assert.equal(pending.operations[3].args.cancelled, false);
+    assert.equal(pending.operations[3].args.originalStart, 750);
+    assert.equal(pending.operations[3].args.label, "Prácticas");
+    assert.equal(pending.operations[4].args.reset, true);
   });
 
   it("rejects expired pairing codes and bad PKCE verifiers", async () => {

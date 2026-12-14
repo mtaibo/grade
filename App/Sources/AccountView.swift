@@ -36,6 +36,27 @@ struct AccountView: View {
         return "Antes de cada fecha"
     }
 
+    private var calendarDetail: String {
+        let count = calendarFeed.calendars.count
+        let subscribed = calendarFeed.calendars.filter {
+            if case .subscribedApple = calendarFeed.subscriptionState(of: $0) { return true }
+            return false
+        }.count
+        #if os(iOS)
+        let direct = CalendarSync.shared.isEnabled
+        if count == 0 && direct { return "Sincronización directa activada" }
+        #endif
+        if count == 0 { return "Tus fechas en Calendario, Google u Outlook" }
+        let base = count == 1
+            ? (subscribed == 1 ? "1 calendario · suscrito" : "1 calendario · sin suscribir")
+            : "\(count) calendarios · \(subscribed) suscritos"
+        #if os(iOS)
+        return direct ? "\(base) · directa activa" : base
+        #else
+        return base
+        #endif
+    }
+
     var body: some View {
         NavigationStack {
             List {
@@ -127,7 +148,7 @@ struct AccountView: View {
                     } label: {
                         AccountRow(
                             title: "Calendario",
-                            detail: calendarFeed.calendars.isEmpty ? "Tus fechas en Calendario, Google u Outlook" : calendarFeed.calendars.count == 1 ? "1 calendario para suscribirte" : "\(calendarFeed.calendars.count) calendarios para suscribirte",
+                            detail: calendarDetail,
                             symbol: "calendar.badge.plus"
                         )
                     }

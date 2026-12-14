@@ -2,7 +2,7 @@ import type { AuthenticatedReader } from "./channels.ts";
 import { authenticateWriter, jsonResponse } from "./channels.ts";
 import { randomUUID } from "./crypto.ts";
 import type { McpToolDefinition, McpToolResult } from "./tools.ts";
-import type { AISnapshot, D1Database, EvaluationNode, SubjectItem } from "./types.ts";
+import type { AISnapshot, D1Database, EvaluationNode, ScheduleInfo, SubjectItem } from "./types.ts";
 
 // Changes an AI asks for. Grade's data lives in the user's private iCloud, which no server can
 // write to, so a change is checked here against the snapshot, queued, and applied by the app the
@@ -11,6 +11,7 @@ import type { AISnapshot, D1Database, EvaluationNode, SubjectItem } from "./type
 
 const MAX_PENDING = 100;
 const LOCAL_DATE_TIME = /^\d{4}-\d{2}-\d{2}(T\d{2}:\d{2})?$/;
+const ISO_DAY = /^\d{4}-\d{2}-\d{2}$/;
 const CLOCK = /^([01]?\d|2[0-3]):[0-5]\d$/;
 
 const subjectArg = {
@@ -99,8 +100,45 @@ export const WRITE_TOOL_DEFINITIONS: McpToolDefinition[] = [
     },
   },
   {
+    name: "set_schedule",
+    description:
+      "Create a class timetable or update an existing one's name, validity dates (start_date and end_date), or free days / holidays. Classes only repeat inside [start_date, end_date].",
+    inputSchema: {
+      type: "object",
+      properties: {
+        schedule: {
+          type: "string",
+          description: "Name or ID of an existing timetable to update. Omit to update the active timetable (or create one if none exists).",
+        },
+        create: {
+          type: "boolean",
+          description: "Set true to create a new timetable even if one already exists (e.g. for the next term). Requires start_date and end_date.",
+        },
+        name: { type: "string", description: "Timetable name (e.g. '1º Cuatrimestre', 'Q3')." },
+        start_date: { type: "string", description: "First day of the timetable, 'YYYY-MM-DD' (inclusive)." },
+        end_date: { type: "string", description: "Last day of the timetable, 'YYYY-MM-DD' (inclusive)." },
+        free_days: {
+          type: "array",
+          description: "Replace the timetable's free days / holidays. Omit to leave existing free days unchanged.",
+          items: {
+            type: "object",
+            properties: {
+              name: { type: "string", description: "Holiday name (e.g. 'Navidad', 'Puente')." },
+              start: { type: "string", description: "First day without class, 'YYYY-MM-DD'." },
+              end: { type: "string", description: "Last day without class, 'YYYY-MM-DD' (defaults to start)." },
+            },
+            required: ["start"],
+            additionalProperties: false,
+          },
+        },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
     name: "add_class",
-    description: "Add a weekly class to the active timetable: a subject (or any title, like a tutorial), weekday, times and room.",
+    description:
+      "Add a weekly class to a timetable: a subject (or any title, like a tutorial), weekday, times, room, and optional validity bounds (from/until). Use set_schedule to set the whole timetable's start_date and end_date.",
     inputSchema: {
       type: "object",
       properties: {
@@ -110,6 +148,9 @@ export const WRITE_TOOL_DEFINITIONS: McpToolDefinition[] = [
         end: { type: "string", description: "'HH:MM'" },
         room: { type: "string" },
         type: { type: "string", description: "Teoría, Prácticas, Seminario…" },
+        schedule: { type: "string", description: "Timetable name or ID (defaults to the active timetable)." },
+        from: { type: "string", description: "First day this class runs, 'YYYY-MM-DD' (optional; defaults to the timetable's start_date)." },
+        until: { type: "string", description: "Last day this class runs, 'YYYY-MM-DD' (optional; defaults to the timetable's end_date)." },
       },
       required: ["subject", "weekday", "start", "end"],
       additionalProperties: false,
@@ -117,13 +158,17 @@ export const WRITE_TOOL_DEFINITIONS: McpToolDefinition[] = [
   },
   {
     name: "change_class",
-    description: "Change one class on one day only: cancel it, or move its time or room that day. The other weeks stay as they are.",
+    description:
+      "Change one class on one day only: cancel or restore it, move its time or room, or clear the exception (reset: true). The other weeks stay as they are.",
     inputSchema: {
       type: "object",
       properties: {
         subject: { type: "string", description: "Subject (or title) of the class." },
         date: { type: "string", description: "The day, 'YYYY-MM-DD'." },
-        cancelled: { type: "boolean" },
+        type: { type: "string", description: "Class type/label (e.g. 'Teoría', 'Prácticas') to disambiguate if the subject has several classes that day." },
+        original_start: { type: "string", description: "Planned start time 'HH:MM', to disambiguate if the subject has several classes that day." },
+        cancelled: { type: "boolean", description: "True to cancel that day's class; false to restore a cancelled class." },
+        reset: { type: "boolean", description: "True to remove all single-day changes and restore the class as normal." },
         start: { type: "string", description: "New start that day, 'HH:MM'." },
         end: { type: "string", description: "New end that day, 'HH:MM'." },
         room: { type: "string" },
@@ -141,6 +186,9 @@ export const WRITE_TOOL_DEFINITIONS: McpToolDefinition[] = [
       properties: {
         subject: { type: "string", description: "Subject (or title) of the class." },
         weekday: { type: "string", description: "Which one, if the subject has several classes a week." },
+        type: { type: "string", description: "Class type/label to disambiguate if the subject has several classes that day." },
+        start: { type: "string", description: "Planned start time 'HH:MM' to disambiguate if needed." },
+        schedule: { type: "string", description: "Timetable name or ID (defaults to the active timetable)." },
         from: { type: "string", description: "First day without it, 'YYYY-MM-DD'. Omit to remove it from the whole timetable." },
       },
       required: ["subject"],
@@ -292,6 +340,54 @@ function check(
         summary: `Nueva asignatura: ${name} (${args.year}º${items.length ? `, ${items.length} partes` : ""})`,
       };
     }
+    case "set_schedule": {
+      const create = args.create === true;
+      const target = create ? undefined : resolveSchedule(snapshot, args.schedule, /* allowEmpty */ true);
+      const isCreating = create || !target;
+      const name = typeof args.name === "string" ? args.name.trim() : null;
+      const startDate = args.start_date === undefined ? null : isoDayOf(args.start_date, "start_date");
+      const endDate = args.end_date === undefined ? null : isoDayOf(args.end_date, "end_date");
+      let freeDays: Array<{ name: string; start: string; end: string }> | null = null;
+      if (args.free_days !== undefined) {
+        if (!Array.isArray(args.free_days)) throw new Error("'free_days' must be an array.");
+        freeDays = args.free_days.map((raw, i) => {
+          if (!raw || typeof raw !== "object") throw new Error(`free_days[${i}] must be an object.`);
+          const entry = raw as Record<string, unknown>;
+          const start = isoDayOf(entry.start, `free_days[${i}].start`);
+          const end = entry.end === undefined ? start : isoDayOf(entry.end, `free_days[${i}].end`);
+          if (end < start) throw new Error(`free_days[${i}].end (${end}) must be on or after start (${start}).`);
+          return { name: typeof entry.name === "string" ? entry.name.trim() : "", start, end };
+        });
+      }
+      if (isCreating) {
+        if (!startDate || !endDate) {
+          throw new Error("Creating a timetable requires both 'start_date' and 'end_date' ('YYYY-MM-DD').");
+        }
+      } else if (name === null && startDate === null && endDate === null && freeDays === null) {
+        throw new Error("Give at least one of 'name', 'start_date', 'end_date', or 'free_days'.");
+      }
+      if (startDate && endDate && endDate < startDate) {
+        throw new Error("'end_date' must be on or after 'start_date'.");
+      }
+      const label = name || target?.name || "Horario";
+      const parts: string[] = [];
+      if (startDate && endDate) parts.push(`${startDate} – ${endDate}`);
+      else if (startDate) parts.push(`desde ${startDate}`);
+      else if (endDate) parts.push(`hasta ${endDate}`);
+      if (freeDays !== null) parts.push(`${freeDays.length} días sin clase`);
+      const detail = parts.length ? `: ${parts.join(", ")}` : "";
+      return {
+        args: {
+          scheduleID: target?.id ?? null,
+          create,
+          name,
+          startDate,
+          endDate,
+          freeDays,
+        },
+        summary: isCreating ? `Nuevo horario «${label}»${detail}` : `Horario «${label}»${detail}`,
+      };
+    }
     case "add_class": {
       const title = typeof args.subject === "string" ? args.subject.trim() : "";
       if (!title) throw new Error("'subject' is required.");
@@ -300,8 +396,14 @@ function check(
       const start = clockOf(args.start, "start");
       const end = clockOf(args.end, "end");
       if (end <= start) throw new Error("'end' must be after 'start'.");
+      const target = args.schedule === undefined ? undefined : resolveSchedule(snapshot, args.schedule, false);
+      const from = args.from === undefined ? null : isoDayOf(args.from, "from");
+      const until = args.until === undefined ? null : isoDayOf(args.until, "until");
+      if (from && until && until < from) throw new Error("'until' must be on or after 'from'.");
+      const rangeNote = from && until ? ` (${from} – ${until})` : from ? ` (desde ${from})` : until ? ` (hasta ${until})` : "";
       return {
         args: {
+          scheduleID: target?.id ?? null,
           subjectID: subject?.id ?? null,
           title: subject?.name ?? title,
           weekday,
@@ -309,45 +411,66 @@ function check(
           end,
           room: typeof args.room === "string" ? args.room : "",
           label: typeof args.type === "string" ? args.type : "",
+          from,
+          until,
         },
-        summary: `Clase de ${subject?.name ?? title}: ${WEEKDAYS_ES[weekday - 1]} ${args.start}–${args.end}`,
+        summary: `Clase de ${subject?.name ?? title}: ${WEEKDAYS_ES[weekday - 1]} ${args.start}–${args.end}${rangeNote}`,
       };
     }
     case "change_class": {
       const title = typeof args.subject === "string" ? args.subject.trim() : "";
       if (!title) throw new Error("'subject' is required.");
-      if (typeof args.date !== "string" || !/^\d{4}-\d{2}-\d{2}$/.test(args.date)) throw new Error("'date' must be 'YYYY-MM-DD'.");
+      const day = isoDayOf(args.date, "date");
       const start = args.start === undefined ? null : clockOf(args.start, "start");
       const end = args.end === undefined ? null : clockOf(args.end, "end");
+      const originalStart = args.original_start === undefined ? null : clockOf(args.original_start, "original_start");
       if (start !== null && end !== null && end <= start) throw new Error("'end' must be after 'start'.");
       const subject = trySubject(snapshot, title);
+      const cancelled = typeof args.cancelled === "boolean" ? args.cancelled : null;
+      const reset = args.reset === true;
+      const summary = reset
+        ? `Restaurar la clase de ${subject?.name ?? title} el ${day}`
+        : cancelled === true
+          ? `Sin clase de ${subject?.name ?? title} el ${day}`
+          : cancelled === false
+            ? `Recuperar la clase de ${subject?.name ?? title} el ${day}`
+            : `Clase de ${subject?.name ?? title} cambiada el ${day}`;
       return {
         args: {
           subjectID: subject?.id ?? null,
           title: subject?.name ?? title,
-          date: args.date,
-          cancelled: args.cancelled === true,
+          date: day,
+          label: typeof args.type === "string" ? args.type : null,
+          originalStart,
+          cancelled,
+          reset,
           start,
           end,
           room: typeof args.room === "string" ? args.room : null,
           note: typeof args.note === "string" ? args.note : null,
         },
-        summary: args.cancelled === true
-          ? `Sin clase de ${subject?.name ?? title} el ${args.date}`
-          : `Clase de ${subject?.name ?? title} cambiada el ${args.date}`,
+        summary,
       };
     }
     case "remove_class": {
       const title = typeof args.subject === "string" ? args.subject.trim() : "";
       if (!title) throw new Error("'subject' is required.");
-      if (args.from !== undefined && (typeof args.from !== "string" || !/^\d{4}-\d{2}-\d{2}$/.test(args.from))) {
-        throw new Error("'from' must be 'YYYY-MM-DD'.");
-      }
+      const from = args.from === undefined ? null : isoDayOf(args.from, "from");
+      const target = args.schedule === undefined ? undefined : resolveSchedule(snapshot, args.schedule, false);
+      const start = args.start === undefined ? null : clockOf(args.start, "start");
       const subject = trySubject(snapshot, title);
       const weekday = args.weekday === undefined ? null : weekdayOf(args.weekday);
       return {
-        args: { subjectID: subject?.id ?? null, title: subject?.name ?? title, weekday, from: args.from ?? null },
-        summary: `Quitar la clase de ${subject?.name ?? title}${weekday ? ` del ${WEEKDAYS_ES[weekday - 1]}` : ""}${args.from ? ` desde el ${args.from}` : ""}`,
+        args: {
+          scheduleID: target?.id ?? null,
+          subjectID: subject?.id ?? null,
+          title: subject?.name ?? title,
+          weekday,
+          label: typeof args.type === "string" ? args.type : null,
+          start,
+          from,
+        },
+        summary: `Quitar la clase de ${subject?.name ?? title}${weekday ? ` del ${WEEKDAYS_ES[weekday - 1]}` : ""}${from ? ` desde el ${from}` : ""}`,
       };
     }
   }
@@ -423,6 +546,42 @@ function clockOf(value: unknown, field: string): number {
   if (typeof value !== "string" || !CLOCK.test(value.trim())) throw new Error(`'${field}' must be 'HH:MM'.`);
   const [h, m] = value.trim().split(":").map(Number);
   return h * 60 + m;
+}
+
+/** Validates 'YYYY-MM-DD' as a real calendar day. */
+function isoDayOf(value: unknown, field: string): string {
+  if (typeof value !== "string" || !ISO_DAY.test(value.trim())) {
+    throw new Error(`'${field}' must be 'YYYY-MM-DD'.`);
+  }
+  const text = value.trim();
+  const [y, m, d] = text.split("-").map(Number);
+  const check = new Date(Date.UTC(y, m - 1, d));
+  if (check.getUTCFullYear() !== y || check.getUTCMonth() !== m - 1 || check.getUTCDate() !== d) {
+    throw new Error(`'${field}' is not a valid calendar date ('${text}').`);
+  }
+  return text;
+}
+
+function resolveSchedule(snapshot: AISnapshot, query: unknown, allowEmpty: boolean): ScheduleInfo | undefined {
+  const schedules = snapshot.schedules ?? [];
+  if (typeof query === "string" && query.trim()) {
+    const q = query.trim();
+    const fq = fold(q);
+    const exact = schedules.find((s) => s.id.toLowerCase() === q.toLowerCase() || fold(s.name) === fq);
+    if (exact) return exact;
+    const partial = schedules.filter((s) => fold(s.name).includes(fq));
+    if (partial.length === 1) return partial[0];
+    if (partial.length > 1) {
+      throw new Error(`Multiple schedules match '${q}': ${partial.map((s) => s.name).join(", ")}.`);
+    }
+    const available = schedules.map((s) => s.name).join(", ");
+    throw new Error(available ? `Schedule '${q}' not found. Available: ${available}.` : `Schedule '${q}' not found.`);
+  }
+  if (!schedules.length) {
+    if (allowEmpty) return undefined;
+    throw new Error("There are no schedules in Grade yet.");
+  }
+  return schedules.find((s) => s.id === snapshot.activeScheduleID) ?? schedules[0];
 }
 
 function fold(text: string): string {

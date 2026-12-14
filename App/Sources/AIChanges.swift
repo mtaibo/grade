@@ -19,27 +19,35 @@ final class AIChanges {
     /// The arguments, already checked and resolved by the server (subject ids, minutes…).
     struct Args: Decodable {
         var subjectID: UUID?
+        var scheduleID: UUID?
+        var create: Bool?
         var item: String?
         var value: Double?
         var outOf: Double?
         var sitting: String?
         var date: String?
         var end: String?
+        var startDate: String?
+        var endDate: String?
         var text: String?
         var name: String?
         var year: Int?
         var term: Int?
         var credits: Double?
         var items: [Item]?
+        var freeDays: [FreeDayArg]?
         var title: String?
         var weekday: Int?
         var start: Int?
         var endMinutes: Int?
+        var originalStart: Int?
         var room: String?
         var label: String?
         var cancelled: Bool?
+        var reset: Bool?
         var note: String?
         var from: String?
+        var until: String?
 
         struct Item: Decodable {
             let name: String
@@ -48,33 +56,48 @@ final class AIChanges {
             let finalExam: Bool
         }
 
+        struct FreeDayArg: Decodable {
+            let name: String?
+            let start: String
+            let end: String?
+        }
+
         enum CodingKeys: String, CodingKey {
-            case subjectID, item, value, outOf, sitting, date, end, text, name, year, term, credits, items
-            case title, weekday, start, room, label, cancelled, note, from
+            case subjectID, scheduleID, create, item, value, outOf, sitting, date, end, startDate, endDate
+            case text, name, year, term, credits, items, freeDays
+            case title, weekday, start, originalStart, room, label, cancelled, reset, note, from, until
         }
 
         init(from decoder: Decoder) throws {
             let c = try decoder.container(keyedBy: CodingKeys.self)
             subjectID = try? c.decodeIfPresent(UUID.self, forKey: .subjectID)
+            scheduleID = try? c.decodeIfPresent(UUID.self, forKey: .scheduleID)
+            create = try? c.decodeIfPresent(Bool.self, forKey: .create)
             item = try? c.decodeIfPresent(String.self, forKey: .item)
             value = try? c.decodeIfPresent(Double.self, forKey: .value)
             outOf = try? c.decodeIfPresent(Double.self, forKey: .outOf)
             sitting = try? c.decodeIfPresent(String.self, forKey: .sitting)
             date = try? c.decodeIfPresent(String.self, forKey: .date)
+            startDate = try? c.decodeIfPresent(String.self, forKey: .startDate)
+            endDate = try? c.decodeIfPresent(String.self, forKey: .endDate)
             text = try? c.decodeIfPresent(String.self, forKey: .text)
             name = try? c.decodeIfPresent(String.self, forKey: .name)
             year = try? c.decodeIfPresent(Int.self, forKey: .year)
             term = try? c.decodeIfPresent(Int.self, forKey: .term)
             credits = try? c.decodeIfPresent(Double.self, forKey: .credits)
             items = try? c.decodeIfPresent([Item].self, forKey: .items)
+            freeDays = try? c.decodeIfPresent([FreeDayArg].self, forKey: .freeDays)
             title = try? c.decodeIfPresent(String.self, forKey: .title)
             weekday = try? c.decodeIfPresent(Int.self, forKey: .weekday)
             start = try? c.decodeIfPresent(Int.self, forKey: .start)
+            originalStart = try? c.decodeIfPresent(Int.self, forKey: .originalStart)
             room = try? c.decodeIfPresent(String.self, forKey: .room)
             label = try? c.decodeIfPresent(String.self, forKey: .label)
             cancelled = try? c.decodeIfPresent(Bool.self, forKey: .cancelled)
+            reset = try? c.decodeIfPresent(Bool.self, forKey: .reset)
             note = try? c.decodeIfPresent(String.self, forKey: .note)
             from = try? c.decodeIfPresent(String.self, forKey: .from)
+            until = try? c.decodeIfPresent(String.self, forKey: .until)
             // `end` is a date for set_date and minutes for the class tools.
             if let minutes = try? c.decodeIfPresent(Int.self, forKey: .end) {
                 endMinutes = minutes
@@ -231,15 +254,68 @@ final class AIChanges {
             }
             return [.removeRecord(id)]
 
+        case "set_schedule":
+            let calendar = Calendar.current
+            let existing: ClassSchedule? = args.create == true
+                ? nil
+                : (args.scheduleID.flatMap { id in library.schedules.first { $0.id == id } } ?? library.schedule(for: .now))
+            let freePeriods: [FreePeriod]? = try args.freeDays?.map { entry in
+                let start = try Self.localDay(entry.start)
+                let end = try entry.end.map(Self.localDay) ?? start
+                guard end >= start else { throw ChangeError(message: "Free period end is before start.") }
+                return FreePeriod(name: entry.name ?? "", start: start, end: end)
+            }
+            if var updated = existing {
+                let before = updated
+                if let name = args.name { updated.name = name }
+                if let startText = args.startDate { updated.startDate = try Self.localDay(startText) }
+                if let endText = args.endDate { updated.endDate = try Self.localDay(endText) }
+                guard calendar.startOfDay(for: updated.endDate) >= calendar.startOfDay(for: updated.startDate) else {
+                    throw ChangeError(message: "Schedule end_date must be on or after start_date.")
+                }
+                if let freePeriods { updated.freeDays = freePeriods }
+                library.saveSchedule(updated)
+                return [.restoreSchedule(before)]
+            } else {
+                guard let startText = args.startDate, let endText = args.endDate else {
+                    throw ChangeError(message: "Creating a timetable requires start_date and end_date.")
+                }
+                let start = try Self.localDay(startText)
+                let end = try Self.localDay(endText)
+                guard end >= start else { throw ChangeError(message: "Schedule end_date must be on or after start_date.") }
+                var made = ClassSchedule(
+                    name: (args.name?.isEmpty == false ? args.name! : (library.degree.termName.isEmpty ? "Horario" : library.degree.termName)),
+                    startDate: start,
+                    endDate: end
+                )
+                if let freePeriods { made.freeDays = freePeriods }
+                library.saveSchedule(made)
+                return [.removeSchedule(made.id)]
+            }
+
         case "add_class":
+            let from = try args.from.map(Self.localDay)
+            let until = try args.until.map(Self.localDay)
+            if let from, let until, until < from {
+                throw ChangeError(message: "'until' must be on or after 'from'.")
+            }
             var undo: [Undo] = []
             let schedule: ClassSchedule
-            if let current = library.schedule(for: .now) {
+            if let id = args.scheduleID {
+                guard let matched = library.schedules.first(where: { $0.id == id }) else {
+                    throw ChangeError(message: "That timetable isn't in Grade any more.")
+                }
+                schedule = matched
+                undo = [.restoreSchedule(matched)]
+            } else if let current = library.schedule(for: .now) {
                 schedule = current
                 undo = [.restoreSchedule(current)]
             } else {
-                // No timetable yet: one for this term, made the way the Horario tab makes it.
-                schedule = ScheduleView.newSchedule(degree: library.degree)
+                // No timetable yet: use the class's bounds if given, otherwise default like Horario.
+                var made = ScheduleView.newSchedule(degree: library.degree)
+                if let from { made.startDate = from }
+                if let until { made.endDate = max(until, made.startDate) }
+                schedule = made
                 library.saveSchedule(schedule)
                 undo = [.removeSchedule(schedule.id)]
             }
@@ -248,37 +324,67 @@ final class AIChanges {
             }
             let item = ScheduledClass(
                 subjectID: args.subjectID, title: args.title ?? "", label: args.label ?? "",
-                weekday: weekday, start: start, end: end, room: args.room ?? ""
+                weekday: weekday, start: start, end: end, room: args.room ?? "",
+                from: from, until: until
             )
             library.updateSchedule(schedule.id) { $0.classes.append(item) }
             return undo
 
         case "change_class":
-            guard let dayText = args.date, let day = try? Self.localDate(dayText) else { throw ChangeError(message: "No date.") }
+            guard let dayText = args.date, let day = try? Self.localDay(dayText) else { throw ChangeError(message: "No date.") }
             let calendar = Calendar.current
             guard let schedule = library.schedules.first(where: { $0.contains(day) }) else {
                 throw ChangeError(message: "No timetable covers \(dayText).")
             }
             let weekday = calendar.component(.weekday, from: day)
-            let candidates = schedule.classes.filter { matches($0, args) && $0.weekday == weekday && $0.isActive(on: day) }
+            let candidates = schedule.classes.filter { item in
+                matches(item, args)
+                    && item.weekday == weekday
+                    && item.isActive(on: day)
+                    && (args.label == nil || matchesLabel(item.label, args.label!))
+                    && (args.originalStart == nil || item.start == args.originalStart)
+            }
             guard let item = candidates.first else { throw ChangeError(message: "No class of \(args.title ?? "that subject") on \(dayText).") }
-            guard candidates.count == 1 || args.start == nil else { throw ChangeError(message: "Several classes that day: say which by its time.") }
+            guard candidates.count == 1 else {
+                throw ChangeError(message: "Several classes of \(args.title ?? "that subject") on \(dayText): say which with 'type' or 'original_start'.")
+            }
             let occurrenceID = "\(item.id.uuidString)/\(ClassSchedule.dayKey(day))"
+            if args.reset == true {
+                library.updateSchedule(schedule.id) { $0.setOverride(nil, for: occurrenceID) }
+                return [.restoreSchedule(schedule)]
+            }
             var change = schedule.overrides[occurrenceID] ?? ClassOverride()
-            if args.cancelled == true { change.isCancelled = true }
+            if let cancelled = args.cancelled { change.isCancelled = cancelled }
             if let start = args.start { change.start = calendar.date(minutes: start, on: day) }
             if let end = args.endMinutes { change.end = calendar.date(minutes: end, on: day) }
-            if let room = args.room { change.room = room }
-            if let note = args.note { change.note = note }
+            if let room = args.room { change.room = room.isEmpty ? nil : room }
+            if let note = args.note { change.note = note.isEmpty ? nil : note }
             library.updateSchedule(schedule.id) { $0.setOverride(change, for: occurrenceID) }
             return [.restoreSchedule(schedule)]
 
         case "remove_class":
-            guard let schedule = library.schedule(for: .now) else { throw ChangeError(message: "There's no timetable.") }
-            let candidates = schedule.classes.filter { matches($0, args) && (args.weekday == nil || $0.weekday == args.weekday) }
+            let schedule: ClassSchedule
+            if let id = args.scheduleID {
+                guard let matched = library.schedules.first(where: { $0.id == id }) else {
+                    throw ChangeError(message: "That timetable isn't in Grade any more.")
+                }
+                schedule = matched
+            } else if let current = library.schedule(for: .now) {
+                schedule = current
+            } else {
+                throw ChangeError(message: "There's no timetable.")
+            }
+            let candidates = schedule.classes.filter { item in
+                matches(item, args)
+                    && (args.weekday == nil || item.weekday == args.weekday)
+                    && (args.label == nil || matchesLabel(item.label, args.label!))
+                    && (args.start == nil || item.start == args.start)
+            }
             guard !candidates.isEmpty else { throw ChangeError(message: "No class of \(args.title ?? "that subject") in the timetable.") }
-            guard candidates.count == 1 else { throw ChangeError(message: "\(candidates.count) classes match: say which by its weekday.") }
-            let from = try args.from.map(Self.localDate)
+            guard candidates.count == 1 else {
+                throw ChangeError(message: "\(candidates.count) classes match: say which by its weekday, type or start time.")
+            }
+            let from = try args.from.map(Self.localDay)
             library.updateSchedule(schedule.id) { $0.remove(candidates[0].id, from: from) }
             return [.restoreSchedule(schedule)]
 
@@ -298,6 +404,22 @@ final class AIChanges {
         if let id = args.subjectID { return item.subjectID == id }
         return library.title(of: item).folding(options: [.caseInsensitive, .diacriticInsensitive], locale: nil)
             == (args.title ?? "").folding(options: [.caseInsensitive, .diacriticInsensitive], locale: nil)
+    }
+
+    private func matchesLabel(_ actual: String, _ query: String) -> Bool {
+        actual.folding(options: [.caseInsensitive, .diacriticInsensitive], locale: nil)
+            == query.trimmingCharacters(in: .whitespaces).folding(options: [.caseInsensitive, .diacriticInsensitive], locale: nil)
+    }
+
+    /// "2026-09-07" as start of day in the device's time zone.
+    static func localDay(_ text: String) throws -> Date {
+        let dayPart = text.split(separator: "T").first.map(String.init) ?? text
+        let parts = dayPart.split(separator: "-").compactMap { Int($0) }
+        guard parts.count == 3,
+              let date = Calendar.current.date(from: DateComponents(year: parts[0], month: parts[1], day: parts[2])) else {
+            throw ChangeError(message: "Bad date '\(text)'.")
+        }
+        return Calendar.current.startOfDay(for: date)
     }
 
     /// "2026-12-18T09:00" in the device's time zone; a day alone is 9:00 that day.

@@ -86,6 +86,40 @@ struct ScheduleTests {
         #expect(decoded == schedule)
     }
 
+    @Test func overrideEntriesResolveAndSortExceptions() {
+        var (schedule, algebra) = Self.schedule()
+        let second = ScheduledClass(title: "Física", label: "Prácticas", weekday: 2, start: 12 * 60, end: 14 * 60)
+        schedule.classes.append(second)
+        schedule.setOverride(ClassOverride(isCancelled: true, note: "Defensa"), for: "\(second.id.uuidString)/2026-11-23")
+        schedule.setOverride(ClassOverride(room: "Aula 9"), for: "\(algebra.id.uuidString)/2026-11-23")
+        schedule.setOverride(ClassOverride(isCancelled: true), for: "\(algebra.id.uuidString)/2026-11-16")
+        // Orphan override for a deleted class is ignored.
+        schedule.overrides["\(UUID().uuidString)/2026-11-20"] = ClassOverride(isCancelled: true)
+
+        let entries = schedule.overrideEntries(calendar: Self.calendar)
+        #expect(entries.count == 3)
+        #expect(entries.map(\.dayKey) == ["2026-11-16", "2026-11-23", "2026-11-23"])
+        // Same day sorts by planned start time (Álgebra 9:00 before Física 12:00).
+        #expect(entries[1].classID == algebra.id)
+        #expect(entries[2].classID == second.id)
+        #expect(entries[2].override.note == "Defensa")
+    }
+
+    @Test func validityWindowAndClassBoundsRestrictPastAndFutureOccurrences() {
+        var schedule = ClassSchedule(name: "Q3", startDate: Self.day(9, 7), endDate: Self.day(12, 20))
+        let bounded = ScheduledClass(
+            title: "Algoritmos", label: "Prácticas", weekday: 3, start: 12 * 60 + 30, end: 14 * 60 + 30,
+            room: "L.0.3", from: Self.day(9, 15), until: Self.day(12, 15)
+        )
+        schedule.classes = [bounded]
+
+        // Nothing before 2026-09-15 or after 2026-12-15, even when querying the whole year.
+        let all = schedule.occurrences(from: Self.day(1, 1), through: Self.day(12, 31), calendar: Self.calendar)
+        #expect(all.first.map { ClassSchedule.dayKey($0.day, calendar: Self.calendar) } == "2026-09-15")
+        #expect(all.last.map { ClassSchedule.dayKey($0.day, calendar: Self.calendar) } == "2026-12-15")
+        #expect(all.count == 14)
+    }
+
     @MainActor @Test func anEndMovesWithItsStart() {
         let record = AlertsTests.record()
         let library = Library(simulating: record, degree: DegreeSettings())
