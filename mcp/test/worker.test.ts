@@ -963,4 +963,35 @@ describe("grade-mcp worker", () => {
     const badHtml = await badRes.text();
     assert.match(badHtml, /Código incorrecto o caducado/);
   });
+
+  it("serves Grade icons and root page metadata so MCP clients show Grade's logo", async () => {
+    const env = createTestEnv();
+    const now = new Date("2026-12-15T09:00:00Z");
+
+    const root = await req(env, "/", {}, now);
+    assert.equal(root.status, 200);
+    assert.match(root.headers.get("Content-Type") ?? "", /text\/html/);
+    const rootHtml = await root.text();
+    assert.match(rootHtml, /href="\/favicon\.ico"/);
+    assert.match(rootHtml, /href="\/icon\.png"/);
+    assert.match(rootHtml, /og:image" content="https:\/\/mcp\.grade\.migueltaibo\.com\/icon\.png"/);
+
+    const ico = await req(env, "/favicon.ico", {}, now);
+    assert.equal(ico.status, 200);
+    assert.equal(ico.headers.get("Content-Type"), "image/x-icon");
+    const icoBytes = new Uint8Array(await ico.arrayBuffer());
+    assert.deepEqual(Array.from(icoBytes.slice(0, 6)), [0, 0, 1, 0, 2, 0]); // ICO header, 2 images
+
+    for (const assetPath of ["/favicon.png", "/icon.png", "/apple-touch-icon.png"]) {
+      const res = await req(env, assetPath, {}, now);
+      assert.equal(res.status, 200);
+      assert.equal(res.headers.get("Content-Type"), "image/png");
+      const bytes = new Uint8Array(await res.arrayBuffer());
+      assert.deepEqual(Array.from(bytes.slice(0, 4)), [0x89, 0x50, 0x4e, 0x47]); // PNG signature
+
+      const head = await req(env, assetPath, { method: "HEAD" }, now);
+      assert.equal(head.status, 200);
+      assert.equal((await head.arrayBuffer()).byteLength, 0);
+    }
+  });
 });

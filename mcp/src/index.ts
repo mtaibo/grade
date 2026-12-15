@@ -1,3 +1,4 @@
+import { handleIconAsset, handleRootPage } from "./assets.ts";
 import {
   handleCreateChannel,
   handleCreatePairingCode,
@@ -47,8 +48,15 @@ export async function handleRequest(
 
   let response: Response;
 
+  // Root page & Grade icon/favicon assets
+  const iconResponse = handleIconAsset(request, path);
+  if (iconResponse) {
+    response = iconResponse;
+  } else if (path === "/" && (request.method === "GET" || request.method === "HEAD")) {
+    response = handleRootPage(request, origin);
+  }
   // Health
-  if (path === "/health" && request.method === "GET") {
+  else if (path === "/health" && request.method === "GET") {
     response = jsonResponse({ ok: true, service: "grade-mcp" });
   }
   // OAuth 2.1 Discovery

@@ -386,7 +386,7 @@ function htmlResponse(html: string, status = 200, scriptNonce?: string): Respons
   // Deliberately omit `form-action`: in CSP3 (Chrome/Safari), `form-action` also applies
   // to 302 redirects after a form POST, which silently blocks OAuth callback redirects to
   // external origins or custom URL schemes after the one-time pairing code is consumed.
-  const cspParts = ["default-src 'none'", "style-src 'unsafe-inline'"];
+  const cspParts = ["default-src 'none'", "style-src 'unsafe-inline'", "img-src 'self'"];
   if (scriptNonce) cspParts.push(`script-src 'nonce-${scriptNonce}'`);
   cspParts.push("frame-ancestors 'none'");
   return new Response(html, {
@@ -457,6 +457,9 @@ const SHARED_STYLES = `
       background: var(--surface); border: 1px solid var(--border);
       box-shadow: var(--shadow); color: var(--text);
     }
+    .brand { display: flex; align-items: center; gap: 12px; margin-bottom: 12px; }
+    .brand img { width: 36px; height: 36px; border-radius: 9px; border: 1px solid var(--border); flex: 0 0 auto; }
+    .brand h1 { margin: 0; }
     h1 { margin: 0 0 8px; font-size: 22px; font-weight: 600; letter-spacing: -0.02em; color: var(--text); }
     p { margin: 0 0 16px; line-height: 1.45; font-size: 15px; color: var(--text); }
     .muted { color: var(--muted); font-size: 14px; }
@@ -498,11 +501,17 @@ function renderAuthorizePage(
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>Conectar con Grade</title>
+  <link rel="icon" href="/favicon.ico" sizes="any" />
+  <link rel="icon" href="/favicon.png" type="image/png" sizes="32x32" />
+  <link rel="apple-touch-icon" href="/apple-touch-icon.png" sizes="180x180" />
   <style>${SHARED_STYLES}  </style>
 </head>
 <body>
   <main class="card">
-    <h1>Conectar con Grade</h1>
+    <div class="brand">
+      <img src="/icon.png" alt="Grade" width="36" height="36" />
+      <h1>Conectar con Grade</h1>
+    </div>
     <p><strong>${safeClient}</strong> pide acceso de <strong>solo lectura</strong> a tus asignaturas, notas, fechas y horario.</p>
     <p class="muted">Abre Grade → Cuenta → Conectar con IA → Vincular IA e introduce el código de 6 dígitos.</p>
     ${errorBanner}
@@ -550,6 +559,9 @@ function renderErrorPage(message: string): string {
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>Error · Grade</title>
+  <link rel="icon" href="/favicon.ico" sizes="any" />
+  <link rel="icon" href="/favicon.png" type="image/png" sizes="32x32" />
+  <link rel="apple-touch-icon" href="/apple-touch-icon.png" sizes="180x180" />
   <style>${SHARED_STYLES}  </style>
 </head>
 <body>
