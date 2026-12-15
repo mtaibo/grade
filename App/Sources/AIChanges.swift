@@ -48,6 +48,10 @@ final class AIChanges {
         var note: String?
         var from: String?
         var until: String?
+        var evaluation: AIEvaluationNodeSpec?
+        var updateItem: AIUpdateItemSpec?
+        var addItem: AIAddItemSpec?
+        var removeItem: AIRemoveItemSpec?
 
         struct Item: Decodable {
             let name: String
@@ -66,6 +70,7 @@ final class AIChanges {
             case subjectID, scheduleID, create, item, value, outOf, sitting, date, end, startDate, endDate
             case text, name, year, term, credits, items, freeDays
             case title, weekday, start, originalStart, room, label, cancelled, reset, note, from, until
+            case evaluation, updateItem, addItem, removeItem
         }
 
         init(from decoder: Decoder) throws {
@@ -98,6 +103,10 @@ final class AIChanges {
             note = try? c.decodeIfPresent(String.self, forKey: .note)
             from = try? c.decodeIfPresent(String.self, forKey: .from)
             until = try? c.decodeIfPresent(String.self, forKey: .until)
+            evaluation = try? c.decodeIfPresent(AIEvaluationNodeSpec.self, forKey: .evaluation)
+            updateItem = try? c.decodeIfPresent(AIUpdateItemSpec.self, forKey: .updateItem)
+            addItem = try? c.decodeIfPresent(AIAddItemSpec.self, forKey: .addItem)
+            removeItem = try? c.decodeIfPresent(AIRemoveItemSpec.self, forKey: .removeItem)
             // `end` is a date for set_date and minutes for the class tools.
             if let minutes = try? c.decodeIfPresent(Int.self, forKey: .end) {
                 endMinutes = minutes
@@ -126,6 +135,9 @@ final class AIChanges {
 
     private(set) var log: [Applied] = []
     private(set) var isChecking = false
+    /// Called after applying operations, before marking them `applied` on the server, so the
+    /// uploaded snapshot already reflects every applied change (no stale reads).
+    @ObservationIgnored var onApplied: (() async -> Void)?
 
     @ObservationIgnored private let library: Library
     @ObservationIgnored private let logURL: URL
@@ -148,20 +160,28 @@ final class AIChanges {
         defer { isChecking = false }
         struct List: Decodable { let operations: [Operation] }
         guard let list: List = try? await GradeServer.request("GET", "/api/operations") else { return 0 }
+        guard !list.operations.isEmpty else { return 0 }
         var applied = 0
+        var outcomes: [(id: String, status: String, message: String?)] = []
         for operation in list.operations {
-            let outcome: (status: String, message: String?)
             do {
                 let undo = try apply(operation)
                 record(Applied(id: operation.id, summary: operation.summary, clientName: operation.clientName, date: .now, undo: undo))
-                outcome = ("applied", nil)
+                outcomes.append((operation.id, "applied", nil))
                 applied += 1
             } catch {
-                outcome = ("failed", (error as? ChangeError)?.message ?? "Grade couldn't apply it.")
+                outcomes.append((operation.id, "failed", (error as? ChangeError)?.message ?? "Grade couldn't apply it."))
             }
-            struct Body: Encodable { let status: String; let message: String? }
+        }
+        // Publish the fresh snapshot before acknowledging `applied`, so an immediate follow-up
+        // read from the AI never sees stale data.
+        if applied > 0 {
+            await onApplied?()
+        }
+        struct Body: Encodable { let status: String; let message: String? }
+        for outcome in outcomes {
             try? await GradeServer.send(
-                "POST", "/api/operations/\(operation.id)",
+                "POST", "/api/operations/\(outcome.id)",
                 body: try? JSONEncoder().encode(Body(status: outcome.status, message: outcome.message))
             )
         }
@@ -239,7 +259,16 @@ final class AIChanges {
             guard let name = args.name, let year = args.year else { throw ChangeError(message: "No name or year.") }
             let credits = args.credits ?? 6
             let id: SubjectRecord.ID
-            if let items = args.items, !items.isEmpty {
+            if let evaluation = args.evaluation {
+                let root: Node
+                do {
+                    root = try AIEvaluationEditing.buildNode(from: evaluation)
+                } catch let error as AIEvaluationError {
+                    throw ChangeError(message: error.message)
+                }
+                let subject = Subject(name: name, ectsCredits: credits, root: root)
+                id = library.addSubject(subject, year: year, term: args.term)
+            } else if let items = args.items, !items.isEmpty {
                 let children = items.map { item in
                     WeightedChild(weight: item.weight, node: .grade(Grade(
                         name: item.name,
@@ -253,6 +282,58 @@ final class AIChanges {
                 id = library.addSubject(name: name, ects: credits, year: year, term: args.term)
             }
             return [.removeRecord(id)]
+
+        case "update_item":
+            var record = try subject(args)
+            let before = record
+            let session: Convocatoria = args.sitting == "extraordinary" ? .extraordinary : .ordinary
+            guard let spec = args.updateItem else { throw ChangeError(message: "Missing item update.") }
+            do {
+                try AIEvaluationEditing.updateItem(spec, on: &record, session: session)
+            } catch let error as AIEvaluationError {
+                throw ChangeError(message: error.message)
+            }
+            library.update(record)
+            return [.restoreRecord(before)]
+
+        case "add_item":
+            var record = try subject(args)
+            let before = record
+            let session: Convocatoria = args.sitting == "extraordinary" ? .extraordinary : .ordinary
+            guard let spec = args.addItem else { throw ChangeError(message: "Missing item to add.") }
+            do {
+                try AIEvaluationEditing.addItem(spec, on: &record, session: session)
+            } catch let error as AIEvaluationError {
+                throw ChangeError(message: error.message)
+            }
+            library.update(record)
+            return [.restoreRecord(before)]
+
+        case "remove_item":
+            var record = try subject(args)
+            let before = record
+            let session: Convocatoria = args.sitting == "extraordinary" ? .extraordinary : .ordinary
+            guard let spec = args.removeItem else { throw ChangeError(message: "Missing item to remove.") }
+            do {
+                try AIEvaluationEditing.removeItem(spec, on: &record, session: session)
+            } catch let error as AIEvaluationError {
+                throw ChangeError(message: error.message)
+            }
+            library.update(record)
+            return [.restoreRecord(before)]
+
+        case "set_evaluation":
+            var record = try subject(args)
+            let before = record
+            let session: Convocatoria = args.sitting == "extraordinary" ? .extraordinary : .ordinary
+            guard let spec = args.evaluation else { throw ChangeError(message: "Missing evaluation tree.") }
+            do {
+                try AIEvaluationEditing.setEvaluation(spec, on: &record, session: session)
+            } catch let error as AIEvaluationError {
+                throw ChangeError(message: error.message)
+            }
+            library.update(record)
+            return [.restoreRecord(before)]
 
         case "set_schedule":
             let calendar = Calendar.current

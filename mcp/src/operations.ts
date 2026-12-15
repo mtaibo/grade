@@ -1,6 +1,18 @@
 import type { AuthenticatedReader } from "./channels.ts";
 import { authenticateWriter, jsonResponse } from "./channels.ts";
 import { randomUUID } from "./crypto.ts";
+import {
+  checkAddItem,
+  checkRemoveItem,
+  checkSetEvaluation,
+  checkUpdateItem,
+  EVALUATION_NODE_SCHEMA,
+  MINIMUM_SCHEMA,
+  normalizeEvaluationTreeForNewSubject,
+  RECOVERY_SCHEMA,
+  WEIGHT_TOLERANCE,
+  type EvaluationPreview,
+} from "./evaluation.ts";
 import type { McpToolDefinition, McpToolResult } from "./tools.ts";
 import type { AISnapshot, D1Database, EvaluationNode, ScheduleInfo, SubjectItem } from "./types.ts";
 
@@ -72,7 +84,7 @@ export const WRITE_TOOL_DEFINITIONS: McpToolDefinition[] = [
   {
     name: "add_subject",
     description:
-      "Add a subject to the current study, optionally with how it's graded: a list of items with weights that add up to 100 (or 1). Without items it gets a single final grade.",
+      "Add a subject to the current study, optionally with how it's graded: either a flat list of items with weights adding up to 100 (or 1), OR a full 'evaluation' tree (groups, minimums, recovery rules, formulas, alternatives — same format as get_subject). Without either it gets a single final grade.",
     inputSchema: {
       type: "object",
       properties: {
@@ -94,8 +106,102 @@ export const WRITE_TOOL_DEFINITIONS: McpToolDefinition[] = [
             additionalProperties: false,
           },
         },
+        evaluation: EVALUATION_NODE_SCHEMA,
       },
       required: ["name", "year"],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "update_item",
+    description:
+      "Edit one evaluation item or group of an existing subject (rename without losing entered grades, change weight, minimum, scale, recovery rule, group combination, absorption, or formula). Pass 'sibling_weights' or 'rebalance: true' when changing weights inside a weighted average so the group still adds up to 100%. Use 'dry_run: true' to preview before queuing.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        subject: subjectArg,
+        item: { type: "string", description: "Item or group id (preferred, from get_subject) or name." },
+        sitting: sittingArg,
+        name: { type: "string", description: "New name (keeps entered grades)." },
+        weight: { type: "number", description: "New weight in parent group (% or fraction)." },
+        sibling_weights: {
+          type: "object",
+          additionalProperties: { type: "number" },
+          description: "Optional map of sibling id/name -> new weight (% or fraction) so the weighted group sums to 100%.",
+        },
+        rebalance: { type: "boolean", description: "Scale other siblings proportionally so the group totals 100%." },
+        scale_max: { type: "number", description: "New maximum grade for this item (default 10)." },
+        minimum: MINIMUM_SCHEMA,
+        recovery: RECOVERY_SCHEMA,
+        combination: { type: "string", description: "For groups: 'weightedAverage', 'sum', 'max', 'min', 'bestOf(N)', or 'undecided'." },
+        category: { type: "string", enum: ["exam", "quiz", "work", "other"] },
+        final_exam: { type: "boolean" },
+        absorbed_by: { type: ["string", "null"], description: "Sibling id or name that absorbs unearned weight, or null to clear." },
+        expression: { type: "string", description: "Updated formula expression for a formula node." },
+        dry_run: { type: "boolean", description: "If true, preview before/after and any affected grades without applying." },
+      },
+      required: ["subject", "item"],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "add_item",
+    description:
+      "Add a new grade item or nested group to an existing group of a subject (defaults to the root group). Pass 'sibling_weights' or 'rebalance: true' in weighted averages so the group sums to 100%. Use 'dry_run: true' to preview.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        subject: subjectArg,
+        parent: { type: "string", description: "Parent group id or name (omit for the root group)." },
+        sitting: sittingArg,
+        item: EVALUATION_NODE_SCHEMA,
+        sibling_weights: {
+          type: "object",
+          additionalProperties: { type: "number" },
+          description: "Optional map of existing sibling id/name -> updated weight (% or fraction).",
+        },
+        rebalance: { type: "boolean", description: "Rebalance existing siblings in a weighted group so all items add up to 100%." },
+        dry_run: { type: "boolean", description: "If true, preview before/after without applying." },
+      },
+      required: ["subject", "item"],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "remove_item",
+    description:
+      "Remove an item or group from its parent group. Pass 'sibling_weights' or 'rebalance: true' in weighted averages so the remaining items sum to 100%. Use 'dry_run: true' to preview and see which entered grades would be lost.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        subject: subjectArg,
+        item: { type: "string", description: "Item or group id (from get_subject) or name to remove." },
+        sitting: sittingArg,
+        sibling_weights: {
+          type: "object",
+          additionalProperties: { type: "number" },
+          description: "Optional map of remaining sibling id/name -> updated weight (% or fraction).",
+        },
+        rebalance: { type: "boolean", description: "Scale remaining siblings proportionally so they add up to 100%." },
+        dry_run: { type: "boolean", description: "If true, preview before/after and any entered grades that would be lost." },
+      },
+      required: ["subject", "item"],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "set_evaluation",
+    description:
+      "Replace the whole evaluation tree of an existing subject in one step (same format returned by get_subject: groups, weights, minimums, recovery rules, formulas, alternatives). Keep existing node 'id' values to preserve entered grades even when renaming or restructuring; counts as one undoable change in Grade. Use 'dry_run: true' to preview before/after and check which entered grades would be preserved or lost.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        subject: subjectArg,
+        sitting: sittingArg,
+        evaluation: EVALUATION_NODE_SCHEMA,
+        dry_run: { type: "boolean", description: "If true, preview before/after, preserved grades, and any lost grades without applying." },
+      },
+      required: ["subject", "evaluation"],
       additionalProperties: false,
     },
   },
@@ -229,12 +335,26 @@ export async function callWriteTool(
     return error("Too many changes are waiting for Grade to apply them. Ask the user to open Grade.");
   }
 
-  let checked: { args: Record<string, unknown>; summary: string };
+  let checked: { args: Record<string, unknown>; summary: string; preview?: EvaluationPreview };
   try {
     checked = check(name, args, snapshot);
   } catch (e) {
     return error((e as Error).message);
   }
+
+  if (args.dry_run === true && checked.preview) {
+    return {
+      content: [{
+        type: "text",
+        text: JSON.stringify({
+          dryRun: true,
+          change: checked.summary,
+          ...checked.preview,
+        }, null, 2),
+      }],
+    };
+  }
+
   const id = randomUUID();
   await db
     .prepare(
@@ -242,15 +362,19 @@ export async function callWriteTool(
     )
     .bind(id, reader.channelId, name, JSON.stringify(checked.args), checked.summary, reader.name, nowMs)
     .run();
+  const responsePayload: Record<string, unknown> = {
+    queued: true,
+    id,
+    change: checked.summary,
+    note: "Grade applies it the next time it runs on the user's iPhone or Mac (within seconds if it's open), and the user can undo it there. Check with list_changes.",
+  };
+  if (checked.preview?.lostGrades.length) {
+    responsePayload.lostGrades = checked.preview.lostGrades;
+  }
   return {
     content: [{
       type: "text",
-      text: JSON.stringify({
-        queued: true,
-        id,
-        change: checked.summary,
-        note: "Grade applies it the next time it runs on the user's iPhone or Mac (within seconds if it's open), and the user can undo it there. Check with list_changes.",
-      }, null, 2),
+      text: JSON.stringify(responsePayload, null, 2),
     }],
   };
 }
@@ -261,7 +385,7 @@ function check(
   name: string,
   args: Record<string, unknown>,
   snapshot: AISnapshot,
-): { args: Record<string, unknown>; summary: string } {
+): { args: Record<string, unknown>; summary: string; preview?: EvaluationPreview } {
   switch (name) {
     case "set_grade": {
       const subject = findSubject(snapshot, args.subject);
@@ -310,6 +434,18 @@ function check(
       if (args.term !== undefined && (!Number.isInteger(args.term) || (args.term as number) < 1)) throw new Error("'term' must be 1 or more.");
       const credits = args.credits === undefined ? 6 : args.credits;
       if (typeof credits !== "number" || !(credits > 0)) throw new Error("'credits' must be positive.");
+      const exists = snapshot.courses.some((c) => c.subjects.some((s) => fold(s.name) === fold(name)));
+      if (exists) throw new Error(`There is already a subject called '${name}'.`);
+      if (args.evaluation !== undefined && args.items !== undefined) {
+        throw new Error("Pass either 'evaluation' (full tree) or 'items' (flat list), not both.");
+      }
+      if (args.evaluation !== undefined) {
+        const evaluation = normalizeEvaluationTreeForNewSubject(args.evaluation);
+        return {
+          args: { name, year: args.year, term: args.term ?? null, credits, evaluation },
+          summary: `Nueva asignatura: ${name} (${args.year}º, evaluación completa)`,
+        };
+      }
       const items = Array.isArray(args.items) ? args.items as Array<Record<string, unknown>> : [];
       let total = 0;
       for (const item of items) {
@@ -319,11 +455,9 @@ function check(
       }
       // Percentages or fractions, as long as they add up.
       const scale = total > 1.5 ? 100 : 1;
-      if (items.length && Math.abs(total - scale) > 0.01 * scale) {
+      if (items.length && Math.abs(total - scale) > WEIGHT_TOLERANCE * scale) {
         throw new Error(`The weights add up to ${total}, not ${scale === 100 ? "100" : "1"}.`);
       }
-      const exists = snapshot.courses.some((c) => c.subjects.some((s) => fold(s.name) === fold(name)));
-      if (exists) throw new Error(`There is already a subject called '${name}'.`);
       return {
         args: {
           name,
@@ -339,6 +473,26 @@ function check(
         },
         summary: `Nueva asignatura: ${name} (${args.year}º${items.length ? `, ${items.length} partes` : ""})`,
       };
+    }
+    case "update_item": {
+      const subject = findSubject(snapshot, args.subject);
+      const sitting = sittingOf(args.sitting);
+      return checkUpdateItem(subject, args, sitting);
+    }
+    case "add_item": {
+      const subject = findSubject(snapshot, args.subject);
+      const sitting = sittingOf(args.sitting);
+      return checkAddItem(subject, args, sitting);
+    }
+    case "remove_item": {
+      const subject = findSubject(snapshot, args.subject);
+      const sitting = sittingOf(args.sitting);
+      return checkRemoveItem(subject, args, sitting);
+    }
+    case "set_evaluation": {
+      const subject = findSubject(snapshot, args.subject);
+      const sitting = sittingOf(args.sitting);
+      return checkSetEvaluation(subject, args, sitting);
     }
     case "set_schedule": {
       const create = args.create === true;
@@ -517,8 +671,10 @@ function findItem(subject: SubjectItem, sitting: "ordinary" | "extraordinary", q
   const tree = sitting === "extraordinary" ? subject.extraordinary?.evaluation : subject.ordinary.evaluation;
   if (!tree) throw new Error(`${subject.name} has no extraordinary sitting.`);
   const items = leaves(tree);
-  const q = typeof query === "string" ? fold(query.trim()) : "";
-  const item = items.find((i) => fold(i.name) === q)
+  const raw = typeof query === "string" ? query.trim() : "";
+  const q = fold(raw);
+  const item = (raw ? items.find((i) => i.id && i.id.toLowerCase() === raw.toLowerCase()) : undefined)
+    ?? items.find((i) => fold(i.name) === q)
     ?? (() => {
       const partial = items.filter((i) => fold(i.name).includes(q));
       return q && partial.length === 1 ? partial[0] : undefined;

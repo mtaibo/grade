@@ -116,6 +116,7 @@ export interface EnteredGrade {
 }
 
 export interface EvaluationNode {
+  id?: string | null;
   kind: "grade" | "group" | "alternatives" | "bonus" | "requirement" | "formula";
   name: string;
   weight?: number | null;

@@ -129,6 +129,9 @@ struct AISnapshot: Codable, Equatable, Sendable {
     /// A readable projection of `Engine.Node`, with sibling references resolved to names and
     /// entered grades attached directly to their leaves.
     struct EvaluationNode: Codable, Equatable, Sendable {
+        /// Stable identifier for this item or group so AI edits can target or replace nodes
+        /// without losing entered grades (`WeightedChild.id`, `Grade.id`, `"root"`, or path).
+        var id: String?
         /// "grade", "group", "alternatives", "bonus", "requirement" or "formula".
         var kind: String
         var name: String
@@ -441,12 +444,37 @@ extension Library {
             leafCount: progress.leafCount,
             isComplete: progress.isComplete,
             verdict: verdictText(progress),
-            evaluation: aiNode(root, in: record, session: session, siblingNames: [:])
+            evaluation: aiNode(
+                root,
+                nodeID: rootNodeID(for: root),
+                in: record,
+                session: session,
+                siblingNames: [:]
+            )
         )
+    }
+
+    nonisolated static func rootNodeID(for root: Node) -> String {
+        if case .grade(let grade) = root, let id = grade.id {
+            return id.uuidString
+        }
+        return "root"
+    }
+
+    nonisolated static func formulaChildNodeID(_ child: Node, parentID: String, variable: String) -> String {
+        if case .grade(let grade) = child, let id = grade.id {
+            return id.uuidString
+        }
+        return "\(parentID)/var:\(variable)"
+    }
+
+    nonisolated static func branchNodeID(parentID: String, index: Int) -> String {
+        "\(parentID)/branch:\(index)"
     }
 
     private static func aiNode(
         _ node: Node,
+        nodeID: String,
         in record: SubjectRecord,
         session: Convocatoria,
         siblingNames: [UUID: String],
@@ -469,6 +497,7 @@ extension Library {
                 )
             }
             return AISnapshot.EvaluationNode(
+                id: nodeID,
                 kind: "grade",
                 name: grade.name,
                 weight: weight,
@@ -490,6 +519,7 @@ extension Library {
             let children = group.children.map { child in
                 aiNode(
                     child.node,
+                    nodeID: child.id.uuidString,
                     in: record,
                     session: session,
                     siblingNames: childNames,
@@ -498,6 +528,7 @@ extension Library {
                 )
             }
             return AISnapshot.EvaluationNode(
+                id: nodeID,
                 kind: "group",
                 name: group.name,
                 weight: weight,
@@ -511,9 +542,10 @@ extension Library {
             )
 
         case .alternatives(let alternatives):
-            let branches = alternatives.branches.map { branch in
+            let branches = alternatives.branches.enumerated().map { index, branch in
                 aiNode(
                     branch.node,
+                    nodeID: branchNodeID(parentID: nodeID, index: index),
                     in: record,
                     session: session,
                     siblingNames: [:],
@@ -521,6 +553,7 @@ extension Library {
                 )
             }
             return AISnapshot.EvaluationNode(
+                id: nodeID,
                 kind: "alternatives",
                 name: alternatives.name,
                 weight: weight,
@@ -546,6 +579,7 @@ extension Library {
                 )
             }
             return AISnapshot.EvaluationNode(
+                id: nodeID,
                 kind: "bonus",
                 name: bonus.name,
                 weight: weight,
@@ -559,6 +593,7 @@ extension Library {
 
         case .requirement(let requirement):
             return AISnapshot.EvaluationNode(
+                id: nodeID,
                 kind: "requirement",
                 name: requirement.name,
                 weight: weight,
@@ -572,9 +607,17 @@ extension Library {
                 + formula.variables.keys.filter { !formula.expression.variableOrder.contains($0) }.sorted()
             let children = orderedNames.compactMap { name -> AISnapshot.EvaluationNode? in
                 guard let child = formula.variables[name] else { return nil }
-                return aiNode(child, in: record, session: session, siblingNames: [:], variable: name)
+                return aiNode(
+                    child,
+                    nodeID: formulaChildNodeID(child, parentID: nodeID, variable: name),
+                    in: record,
+                    session: session,
+                    siblingNames: [:],
+                    variable: name
+                )
             }
             return AISnapshot.EvaluationNode(
+                id: nodeID,
                 kind: "formula",
                 name: formula.name,
                 weight: weight,

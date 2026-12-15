@@ -475,7 +475,26 @@ describe("grade-mcp worker", () => {
     };
     assert.deepEqual(
       listTools.result.tools.map((t) => t.name),
-      ["list_subjects", "get_subject", "upcoming_dates", "get_schedule", "get_record", "set_grade", "set_date", "set_notes", "add_subject", "set_schedule", "add_class", "change_class", "remove_class", "list_changes"],
+      [
+        "list_subjects",
+        "get_subject",
+        "upcoming_dates",
+        "get_schedule",
+        "get_record",
+        "set_grade",
+        "set_date",
+        "set_notes",
+        "add_subject",
+        "update_item",
+        "add_item",
+        "remove_item",
+        "set_evaluation",
+        "set_schedule",
+        "add_class",
+        "change_class",
+        "remove_class",
+        "list_changes",
+      ],
     );
 
     // list_subjects filtered by year
@@ -993,5 +1012,251 @@ describe("grade-mcp worker", () => {
       assert.equal(head.status, 200);
       assert.equal((await head.arrayBuffer()).byteLength, 0);
     }
+  });
+
+  it("edits subject evaluation trees with stable ids, weight validation, dry_run previews, and full tree creation", async () => {
+    const env = createTestEnv();
+    const now = new Date("2026-12-15T09:00:00Z");
+
+    const { writeToken } = (await (await req(env, "/api/channels", { method: "POST" }, now)).json()) as {
+      writeToken: string;
+    };
+    const { token: accessToken } = (await (
+      await req(
+        env,
+        "/api/tokens",
+        {
+          method: "POST",
+          headers: { Authorization: `Bearer ${writeToken}`, "Content-Type": "application/json" },
+          body: JSON.stringify({ name: "Claude" }),
+        },
+        now,
+      )
+    ).json()) as { token: string };
+
+    // Upload a snapshot with stable ids and a 3-TGR nested group like Algoritmos.
+    const snap = sampleSnapshot();
+    snap.courses[0].subjects[0].ordinary.evaluation = {
+      id: "root",
+      kind: "group",
+      name: "Algoritmos",
+      combination: "weightedAverage",
+      children: [
+        {
+          id: "grp-practicas",
+          kind: "group",
+          name: "Prácticas",
+          weight: 0.4,
+          combination: "weightedAverage",
+          children: [
+            {
+              id: "item-tgr1",
+              kind: "grade",
+              name: "TGR 1",
+              weight: 0.3333,
+              scaleMax: 10,
+              grade: { value: 5, outOf: 10, normalized: 5, carriedOver: false, locked: false },
+            },
+            {
+              id: "item-tgr2",
+              kind: "grade",
+              name: "TGR 2",
+              weight: 0.3333,
+              scaleMax: 10,
+              grade: { value: 6, outOf: 10, normalized: 6, carriedOver: false, locked: false },
+            },
+            {
+              id: "item-tgr3",
+              kind: "grade",
+              name: "TGR 3",
+              weight: 0.3333,
+              scaleMax: 10,
+              grade: { value: 7, outOf: 10, normalized: 7, carriedOver: false, locked: false },
+            },
+          ],
+        },
+        {
+          id: "item-exam",
+          kind: "grade",
+          name: "Examen final",
+          weight: 0.6,
+          scaleMax: 10,
+          isFinalExam: true,
+        },
+      ],
+    };
+    snap.courses[0].subjects[0].name = "Algoritmos";
+
+    const put = await req(
+      env,
+      "/api/snapshot",
+      {
+        method: "PUT",
+        headers: { Authorization: `Bearer ${writeToken}`, "Content-Type": "application/json" },
+        body: JSON.stringify(snap),
+      },
+      now,
+    );
+    assert.equal(put.status, 200);
+
+    const call = async (name: string, args: Record<string, unknown>) => {
+      const res = await req(
+        env,
+        "/mcp",
+        {
+          method: "POST",
+          headers: { Authorization: `Bearer ${accessToken}`, "Content-Type": "application/json" },
+          body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name, arguments: args } }),
+        },
+        now,
+      );
+      const body = (await res.json()) as { result: { content: Array<{ text: string }>; isError?: boolean } };
+      return body.result;
+    };
+
+    // 1. get_subject returns generatedAt and stable ids on every item and group.
+    const subjRes = await call("get_subject", { subject: "Algoritmos", session: "ordinary" });
+    assert.ok(!subjRes.isError);
+    const subjData = JSON.parse(subjRes.content[0].text);
+    assert.equal(subjData.generatedAt, snap.generatedAt);
+    assert.equal(subjData.ordinary.evaluation.id, "root");
+    assert.equal(subjData.ordinary.evaluation.children[0].id, "grp-practicas");
+    assert.equal(subjData.ordinary.evaluation.children[0].children[0].id, "item-tgr1");
+
+    // 2. update_item rejects weights that don't add up to 100%.
+    const badWeight = await call("update_item", {
+      subject: "Algoritmos",
+      item: "grp-practicas",
+      weight: 50,
+    });
+    assert.equal(badWeight.isError, true);
+    assert.match(badWeight.content[0].text, /110%/);
+
+    // 3. update_item dry_run previews rename + rebalanced weights WITHOUT queuing.
+    const dryUpdate = await call("update_item", {
+      subject: "Algoritmos",
+      item: "item-tgr1",
+      name: "Práctica 1",
+      weight: 0.3333,
+      sibling_weights: { "item-tgr2": 0.3333, "item-tgr3": 0.3333 },
+      minimum: { threshold: 4, consequence: "cap_at", cap: 4.5 },
+      recovery: { rule: "saved_if_at_least", threshold: 5 },
+      dry_run: true,
+    });
+    assert.ok(!dryUpdate.isError);
+    const dryUpdateData = JSON.parse(dryUpdate.content[0].text);
+    assert.equal(dryUpdateData.dryRun, true);
+    assert.equal(dryUpdateData.preservedGrades.length, 1);
+    assert.equal(dryUpdateData.preservedGrades[0].from, "TGR 1");
+    assert.equal(dryUpdateData.preservedGrades[0].to, "Práctica 1");
+
+    // Confirm nothing was queued by dry_run.
+    const opsAfterDry = (await (
+      await req(env, "/api/operations", { headers: { Authorization: `Bearer ${writeToken}` } }, now)
+    ).json()) as { operations: unknown[] };
+    assert.equal(opsAfterDry.operations.length, 0);
+
+    // 4. add_item with rebalance: true adds TGR 4 and rebalances all 4 to 25%.
+    const addRes = await call("add_item", {
+      subject: "Algoritmos",
+      parent: "grp-practicas",
+      item: { kind: "grade", name: "TGR 4" },
+      rebalance: true,
+    });
+    assert.ok(!addRes.isError);
+    assert.equal(JSON.parse(addRes.content[0].text).queued, true);
+
+    // 5. remove_item dry_run warns about lost grade on TGR 3.
+    const dryRemove = await call("remove_item", {
+      subject: "Algoritmos",
+      item: "item-tgr3",
+      rebalance: true,
+      dry_run: true,
+    });
+    assert.ok(!dryRemove.isError);
+    const dryRemoveData = JSON.parse(dryRemove.content[0].text);
+    assert.equal(dryRemoveData.dryRun, true);
+    assert.equal(dryRemoveData.lostGrades.length, 1);
+    assert.equal(dryRemoveData.lostGrades[0].name, "TGR 3");
+    assert.equal(dryRemoveData.lostGrades[0].value, 7);
+
+    // 6. set_evaluation dry_run preserves kept ids and reports dropped ids as lostGrades.
+    const drySet = await call("set_evaluation", {
+      subject: "Algoritmos",
+      dry_run: true,
+      evaluation: {
+        kind: "group",
+        name: "Algoritmos",
+        combination: "weightedAverage",
+        children: [
+          {
+            id: "grp-practicas",
+            kind: "group",
+            name: "Labs",
+            weight: 40,
+            combination: "weightedAverage",
+            children: [
+              { id: "item-tgr1", kind: "grade", name: "Lab 1", weight: 50 },
+              { id: "item-tgr2", kind: "grade", name: "Lab 2", weight: 50 },
+            ],
+          },
+          { id: "item-exam", kind: "grade", name: "Examen", weight: 60, final_exam: true },
+        ],
+      },
+    });
+    assert.ok(!drySet.isError);
+    const drySetData = JSON.parse(drySet.content[0].text);
+    assert.equal(drySetData.dryRun, true);
+    assert.equal(drySetData.preservedGrades.length, 2);
+    assert.equal(drySetData.lostGrades.length, 1);
+    assert.equal(drySetData.lostGrades[0].name, "TGR 3");
+
+    // 7. set_evaluation rejects invalid formula variables.
+    const badFormula = await call("set_evaluation", {
+      subject: "Algoritmos",
+      evaluation: {
+        kind: "formula",
+        name: "Algoritmos",
+        expression: "0,4 * P + 0,6 * Z",
+        children: [{ kind: "grade", name: "Prácticas", variable: "P" }],
+      },
+    });
+    assert.equal(badFormula.isError, true);
+    assert.match(badFormula.content[0].text, /Unknown variable 'Z'/);
+
+    // 8. add_subject accepts a full nested evaluation tree.
+    const addFull = await call("add_subject", {
+      name: "Bases de Datos",
+      year: 2,
+      term: 4,
+      credits: 6,
+      evaluation: {
+        kind: "group",
+        name: "Bases de Datos",
+        combination: "weightedAverage",
+        children: [
+          {
+            kind: "group",
+            name: "Prácticas",
+            weight: 30,
+            combination: "weightedAverage",
+            children: [
+              { kind: "grade", name: "P1", weight: 0.3333 },
+              { kind: "grade", name: "P2", weight: 0.3333 },
+              { kind: "grade", name: "P3", weight: 0.3333 },
+            ],
+          },
+          {
+            kind: "grade",
+            name: "Examen final",
+            weight: 70,
+            final_exam: true,
+            minimum: { threshold: 4, consequence: "fails" },
+          },
+        ],
+      },
+    });
+    assert.ok(!addFull.isError);
+    assert.equal(JSON.parse(addFull.content[0].text).queued, true);
   });
 });

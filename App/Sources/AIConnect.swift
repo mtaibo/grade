@@ -59,6 +59,9 @@ final class AIConnection {
         isEnabled = ChannelKeychain.load()?.hasAI ?? false
         allowsChanges = ChannelKeychain.load()?.allowsAIChanges ?? true
         lastPublished = UserDefaults.standard.object(forKey: "aiLastPublished") as? Date
+        changes.onApplied = { [weak self] in
+            await self?.publishImmediately()
+        }
     }
 
     // MARK: Turning it on and off
@@ -127,6 +130,12 @@ final class AIConnection {
         guard isEnabled else { return }
         if let lastPublished, Date.now.timeIntervalSince(lastPublished) < 3600 { return }
         Task { await publishNow() }
+    }
+
+    func publishImmediately() async {
+        publishTask?.cancel()
+        publishTask = nil
+        await publishNow()
     }
 
     func publishNow() async {

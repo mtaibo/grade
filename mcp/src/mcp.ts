@@ -105,7 +105,7 @@ async function dispatchOne(
             icons: [{ src: `${origin}/icon.png`, mimeType: "image/png", sizes: ["256x256"] }],
           },
           instructions:
-            "The user's Grade academic tracker: subjects, how each is graded, grades, what's needed to pass, dates, class timetable and record (read tools), and changes to them (set_grade, set_date, set_notes, add_subject, add_class, change_class, remove_class). Changes are queued and applied by the Grade app the next time it runs, within seconds if it's open; the user can undo them there. Check them with list_changes.",
+            "The user's Grade academic tracker: subjects, how each is graded, grades, what's needed to pass, dates, class timetable and record (read tools), and changes to them (set_grade, set_date, set_notes, add_subject, update_item, add_item, remove_item, set_evaluation, set_schedule, add_class, change_class, remove_class). Evaluation edits support dry_run: true to preview before/after and any entered grades that would be preserved or lost; keep item 'id' values from get_subject when restructuring. Changes are queued and applied by the Grade app the next time it runs, within seconds if it's open; the user can undo them there. Check them with list_changes.",
         },
       };
     }

@@ -233,6 +233,7 @@ function handleGetSubject(
   const result: Record<string, unknown> = {
     id: match.id,
     name: match.name,
+    generatedAt: snapshot.generatedAt,
     year: match.year,
     yearLabel: match.yearLabel,
     term: match.term ?? null,
@@ -458,6 +459,7 @@ function formatSitting(sitting: SittingInfo): Record<string, unknown> {
 
 function compactNode(node: EvaluationNode): Record<string, unknown> {
   const out: Record<string, unknown> = {
+    ...(node.id != null ? { id: node.id } : {}),
     kind: node.kind,
     name: node.name,
   };
