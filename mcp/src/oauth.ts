@@ -110,7 +110,8 @@ export async function handleAuthorizeGet(
   if ("error" in validation) {
     return htmlResponse(renderErrorPage(validation.error), 400);
   }
-  return htmlResponse(renderAuthorizePage(validation.clientName, validation.params));
+  const nonce = randomToken("", 16);
+  return htmlResponse(renderAuthorizePage(validation.clientName, validation.params, undefined, nonce), 200, nonce);
 }
 
 export async function handleAuthorizePost(
@@ -133,13 +134,16 @@ export async function handleAuthorizePost(
 
   const rawCode = normalizePairingCode(String(form.get("pairing_code") ?? ""));
   if (!/^\d{6}$/.test(rawCode)) {
+    const nonce = randomToken("", 16);
     return htmlResponse(
       renderAuthorizePage(
         validation.clientName,
         params,
         "Introduce el código de 6 dígitos que aparece en Grade.",
+        nonce,
       ),
       400,
+      nonce,
     );
   }
 
@@ -150,13 +154,16 @@ export async function handleAuthorizePost(
     .first<{ channel_id: string; expires_at: number }>();
 
   if (!pairing || pairing.expires_at <= nowMs) {
+    const nonce = randomToken("", 16);
     return htmlResponse(
       renderAuthorizePage(
         validation.clientName,
         params,
         "Código incorrecto o caducado. Genera uno nuevo en Grade → Cuenta → Conectar con IA.",
+        nonce,
       ),
       400,
+      nonce,
     );
   }
 
@@ -166,13 +173,16 @@ export async function handleAuthorizePost(
     .bind(codeHash)
     .run();
   if ((consumed.meta.changes ?? 0) !== 1) {
+    const nonce = randomToken("", 16);
     return htmlResponse(
       renderAuthorizePage(
         validation.clientName,
         params,
         "Este código ya ha sido usado. Genera uno nuevo en Grade.",
+        nonce,
       ),
       400,
+      nonce,
     );
   }
 
@@ -223,7 +233,20 @@ export async function handleToken(
 
   const code = params.code ?? "";
   const redirectUri = params.redirect_uri ?? "";
-  const clientId = params.client_id ?? "";
+  let clientId = params.client_id ?? "";
+  if (!clientId) {
+    const auth = request.headers.get("Authorization") ?? "";
+    const match = /^Basic\s+(.+)$/i.exec(auth.trim());
+    if (match) {
+      try {
+        const decoded = atob(match[1].trim());
+        const sep = decoded.indexOf(":");
+        clientId = decodeURIComponent(sep >= 0 ? decoded.slice(0, sep) : decoded);
+      } catch {
+        // Ignore malformed Basic header; missing client_id fails below.
+      }
+    }
+  }
   const codeVerifier = params.code_verifier ?? "";
 
   if (!code || !redirectUri || !clientId || !codeVerifier) {
@@ -359,14 +382,21 @@ function isAllowedRedirectUri(uri: string): boolean {
   return false;
 }
 
-function htmlResponse(html: string, status = 200): Response {
+function htmlResponse(html: string, status = 200, scriptNonce?: string): Response {
+  // Deliberately omit `form-action`: in CSP3 (Chrome/Safari), `form-action` also applies
+  // to 302 redirects after a form POST, which silently blocks OAuth callback redirects to
+  // external origins or custom URL schemes after the one-time pairing code is consumed.
+  const cspParts = ["default-src 'none'", "style-src 'unsafe-inline'"];
+  if (scriptNonce) cspParts.push(`script-src 'nonce-${scriptNonce}'`);
+  cspParts.push("frame-ancestors 'none'");
   return new Response(html, {
     status,
     headers: {
       "Content-Type": "text/html; charset=utf-8",
       "Cache-Control": "no-store",
+      "Referrer-Policy": "no-referrer",
       "X-Frame-Options": "DENY",
-      "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'",
+      "Content-Security-Policy": cspParts.join("; "),
     },
   });
 }
@@ -380,60 +410,95 @@ function escapeHtml(text: string): string {
     .replace(/'/g, "&#39;");
 }
 
+const SHARED_STYLES = `
+    :root {
+      color-scheme: light dark;
+      --bg: #f5f5f7;
+      --surface: #ffffff;
+      --border: #e5e5ea;
+      --text: #1d1d1f;
+      --muted: #6e6e73;
+      --input-bg: #ffffff;
+      --input-border: #d2d2d7;
+      --placeholder: #8e8e93;
+      --accent: #007aff;
+      --accent-hover: #0066d6;
+      --focus-ring: rgba(0, 122, 255, 0.22);
+      --error-bg: rgba(255, 59, 48, 0.12);
+      --error-text: #d70015;
+      --shadow: 0 12px 32px rgba(0, 0, 0, 0.06);
+    }
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --bg: #0b0b0c;
+        --surface: #1c1c1e;
+        --border: #2c2c2e;
+        --text: #f5f5f7;
+        --muted: #a1a1a6;
+        --input-bg: #2c2c2e;
+        --input-border: #3a3a3c;
+        --placeholder: #636366;
+        --accent: #0a84ff;
+        --accent-hover: #0070e0;
+        --focus-ring: rgba(10, 132, 255, 0.35);
+        --error-bg: rgba(255, 69, 58, 0.18);
+        --error-text: #ff6961;
+        --shadow: 0 12px 32px rgba(0, 0, 0, 0.35);
+      }
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0; min-height: 100vh; display: grid; place-items: center; padding: 24px;
+      font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", system-ui, sans-serif;
+      background: var(--bg); color: var(--text);
+    }
+    .card {
+      width: 100%; max-width: 400px; padding: 28px; border-radius: 20px;
+      background: var(--surface); border: 1px solid var(--border);
+      box-shadow: var(--shadow); color: var(--text);
+    }
+    h1 { margin: 0 0 8px; font-size: 22px; font-weight: 600; letter-spacing: -0.02em; color: var(--text); }
+    p { margin: 0 0 16px; line-height: 1.45; font-size: 15px; color: var(--text); }
+    .muted { color: var(--muted); font-size: 14px; }
+    label { display: block; font-size: 13px; font-weight: 600; margin-bottom: 8px; color: var(--text); }
+    input[type="text"] {
+      width: 100%; padding: 14px 16px; font-size: 24px; letter-spacing: 0.2em;
+      text-align: center; font-variant-numeric: tabular-nums;
+      border-radius: 12px; border: 1px solid var(--input-border);
+      background: var(--input-bg); color: var(--text); outline: none;
+    }
+    input[type="text"]::placeholder { color: var(--placeholder); }
+    input[type="text"]:focus { border-color: var(--accent); box-shadow: 0 0 0 3px var(--focus-ring); }
+    button {
+      width: 100%; margin-top: 16px; padding: 13px 16px; border: 0; border-radius: 12px;
+      background: var(--accent); color: #fff; font-size: 16px; font-weight: 600; cursor: pointer;
+    }
+    button:hover:not(:disabled) { background: var(--accent-hover); }
+    button:disabled { opacity: 0.65; cursor: wait; }
+    .error {
+      padding: 10px 12px; border-radius: 10px; font-size: 14px;
+      background: var(--error-bg); color: var(--error-text);
+    }
+`;
+
 function renderAuthorizePage(
   clientName: string,
   params: AuthorizeParams,
   error?: string,
+  scriptNonce = "",
 ): string {
   const safeClient = escapeHtml(clientName);
   const errorBanner = error
     ? `<p class="error" role="alert">${escapeHtml(error)}</p>`
     : "";
+  const nonceAttr = scriptNonce ? ` nonce="${escapeHtml(scriptNonce)}"` : "";
   return `<!doctype html>
 <html lang="es">
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>Conectar con Grade</title>
-  <style>
-    :root { color-scheme: light dark; }
-    * { box-sizing: border-box; }
-    body {
-      margin: 0; min-height: 100vh; display: grid; place-items: center; padding: 24px;
-      font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", system-ui, sans-serif;
-      background: #f5f5f7; color: #1d1d1f;
-    }
-    @media (prefers-color-scheme: dark) {
-      body { background: #0b0b0c; color: #f5f5f7; }
-      .card { background: #1c1c1e; border-color: #2c2c2e; }
-      input { background: #2c2c2e; border-color: #3a3a3c; color: #f5f5f7; }
-      .muted { color: #98989d; }
-    }
-    .card {
-      width: 100%; max-width: 400px; padding: 28px; border-radius: 20px;
-      background: #fff; border: 1px solid #e5e5ea;
-      box-shadow: 0 12px 32px rgba(0,0,0,0.06);
-    }
-    h1 { margin: 0 0 8px; font-size: 22px; font-weight: 600; letter-spacing: -0.02em; }
-    p { margin: 0 0 16px; line-height: 1.45; font-size: 15px; }
-    .muted { color: #6e6e73; font-size: 14px; }
-    label { display: block; font-size: 13px; font-weight: 600; margin-bottom: 8px; }
-    input[type="text"] {
-      width: 100%; padding: 14px 16px; font-size: 24px; letter-spacing: 0.2em;
-      text-align: center; font-variant-numeric: tabular-nums;
-      border-radius: 12px; border: 1px solid #d2d2d7; outline: none;
-    }
-    input[type="text"]:focus { border-color: #007aff; box-shadow: 0 0 0 3px rgba(0,122,255,0.2); }
-    button {
-      width: 100%; margin-top: 16px; padding: 13px 16px; border: 0; border-radius: 12px;
-      background: #007aff; color: #fff; font-size: 16px; font-weight: 600; cursor: pointer;
-    }
-    button:hover { background: #0066d6; }
-    .error {
-      padding: 10px 12px; border-radius: 10px; font-size: 14px;
-      background: rgba(255,59,48,0.12); color: #d70015;
-    }
-  </style>
+  <style>${SHARED_STYLES}  </style>
 </head>
 <body>
   <main class="card">
@@ -451,6 +516,29 @@ function renderAuthorizePage(
       <button type="submit">Autorizar solo lectura</button>
     </form>
   </main>
+  <script${nonceAttr}>
+    (() => {
+      const form = document.querySelector("form");
+      const button = form && form.querySelector('button[type="submit"]');
+      if (!form || !button) return;
+      let submitted = false;
+      const idleLabel = button.textContent;
+      form.addEventListener("submit", (event) => {
+        if (submitted) {
+          event.preventDefault();
+          return;
+        }
+        submitted = true;
+        button.disabled = true;
+        button.textContent = "Autorizando…";
+      });
+      window.addEventListener("pageshow", () => {
+        submitted = false;
+        button.disabled = false;
+        button.textContent = idleLabel;
+      });
+    })();
+  </script>
 </body>
 </html>`;
 }
@@ -462,13 +550,13 @@ function renderErrorPage(message: string): string {
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>Error · Grade</title>
-  <style>
-    body { font-family: -apple-system, BlinkMacSystemFont, system-ui, sans-serif; padding: 32px; max-width: 480px; margin: 0 auto; }
-  </style>
+  <style>${SHARED_STYLES}  </style>
 </head>
 <body>
-  <h1>No se puede autorizar</h1>
-  <p>${escapeHtml(message)}</p>
+  <main class="card">
+    <h1>No se puede autorizar</h1>
+    <p class="muted">${escapeHtml(message)}</p>
+  </main>
 </body>
 </html>`;
 }

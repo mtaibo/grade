@@ -905,4 +905,62 @@ describe("grade-mcp worker", () => {
     );
     assert.equal(badPkce.status, 400);
   });
+
+  it("renders legible light/dark OAuth authorize page without form-action redirect blocks and with double-submit guard", async () => {
+    const env = createTestEnv();
+    const now = new Date("2026-12-15T08:00:00Z");
+
+    const { client_id: clientId } = (await (
+      await req(
+        env,
+        "/oauth/register",
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            client_name: "Claude",
+            redirect_uris: ["https://claude.ai/api/mcp/auth_callback"],
+          }),
+        },
+        now,
+      )
+    ).json()) as { client_id: string };
+
+    const challenge = await sha256Base64Url("verifier-for-csp-and-theme-check-123456");
+    const authUrl =
+      `/oauth/authorize?response_type=code&client_id=${encodeURIComponent(clientId)}` +
+      `&redirect_uri=${encodeURIComponent("https://claude.ai/api/mcp/auth_callback")}` +
+      `&code_challenge=${encodeURIComponent(challenge)}&code_challenge_method=S256&state=abc`;
+
+    const res = await req(env, authUrl, {}, now);
+    assert.equal(res.status, 200);
+
+    // CSP must NOT set `form-action` (which blocks cross-origin 302 OAuth callbacks in Chromium/WebKit).
+    const csp = res.headers.get("Content-Security-Policy") ?? "";
+    assert.doesNotMatch(csp, /form-action/i);
+    assert.match(csp, /frame-ancestors 'none'/);
+    const nonceMatch = /script-src 'nonce-([^']+)'/.exec(csp);
+    assert.ok(nonceMatch, "Expected script-src nonce in CSP");
+
+    const html = await res.text();
+    // Script uses the exact CSP nonce and disables duplicate form submissions.
+    assert.ok(html.includes(`<script nonce="${nonceMatch[1]}">`));
+    assert.match(html, /button\.disabled = true/);
+    // Light/dark theme uses CSS custom properties so dark-mode card/text cannot be overridden by light rules.
+    assert.match(html, /--surface:\s*#1c1c1e/);
+    assert.match(html, /\.card\s*\{[^}]*background:\s*var\(--surface\)/);
+
+    // Invalid code returns a clear error on the first POST, also without form-action block.
+    const badForm = new FormData();
+    badForm.set("client_id", clientId);
+    badForm.set("redirect_uri", "https://claude.ai/api/mcp/auth_callback");
+    badForm.set("code_challenge", challenge);
+    badForm.set("state", "abc");
+    badForm.set("pairing_code", "123-456");
+    const badRes = await req(env, "/oauth/authorize", { method: "POST", body: badForm }, now);
+    assert.equal(badRes.status, 400);
+    assert.doesNotMatch(badRes.headers.get("Content-Security-Policy") ?? "", /form-action/i);
+    const badHtml = await badRes.text();
+    assert.match(badHtml, /Código incorrecto o caducado/);
+  });
 });
