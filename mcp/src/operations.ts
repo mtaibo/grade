@@ -352,7 +352,7 @@ export async function callWriteTool(
   try {
     checked = check(opTool, opArgs, snapshot, { hasPendingScheduleOps });
   } catch (e) {
-    return error((e as Error).message);
+    return error(await explainMissingSchedule((e as Error).message, db, reader.channelId));
   }
 
   if (opArgs.dry_run === true && checked.preview) {
@@ -941,6 +941,35 @@ function snapshotDayOf(raw: string | null | undefined, timeZone?: string | null)
   const m = parts.find((p) => p.type === "month")?.value;
   const d = parts.find((p) => p.type === "day")?.value;
   return y && m && d ? `${y}-${m}-${d}` : null;
+}
+
+/**
+ * A timetable created through the queue only exists once the app applies it, so classes aimed at it
+ * fail until then. AIs kept retrying the same call (16 times in a row once): say why, and what to do.
+ */
+async function explainMissingSchedule(message: string, db: D1Database, channelId: string): Promise<string> {
+  const missing = /^Schedule '(.+)' not found\./.exec(message);
+  if (!missing) return message;
+  const { results } = await db
+    .prepare("SELECT args_json FROM operations WHERE channel_id = ? AND status = 'pending' AND tool = 'set_schedule'")
+    .bind(channelId)
+    .all<{ args_json: string }>();
+  const wanted = fold(missing[1]);
+  const queued = results.some((r) => {
+    try {
+      const a = JSON.parse(r.args_json) as { create?: boolean; name?: string | null };
+      return a.create === true && typeof a.name === "string" && fold(a.name) === wanted;
+    } catch {
+      return false;
+    }
+  });
+  if (queued) {
+    return `${message} The timetable '${missing[1]}' is queued to be created and exists only once the Grade app applies it ` +
+      "(when the user opens Grade; see list_changes). Its classes can't be added before that: don't retry now, " +
+      "tell the user to open Grade, then add them.";
+  }
+  return `${message} To make a new timetable: set_schedule with create: true, name, start_date and end_date ` +
+    "(it exists once the Grade app applies it; add its classes after that).";
 }
 
 function resolveSchedule(snapshot: AISnapshot, query: unknown, allowEmpty: boolean): ScheduleInfo | undefined {

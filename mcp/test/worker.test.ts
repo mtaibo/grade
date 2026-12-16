@@ -804,6 +804,15 @@ describe("grade-mcp worker", () => {
     });
     assert.equal(newSched.isError, undefined);
 
+    // Classes for a timetable still waiting in the queue: say it's queued, so the AI stops retrying.
+    const early = await call("add_class", { subject: "Estadística", weekday: "lunes", start: "9:00", end: "10:00", schedule: "2º Cuatrimestre" });
+    assert.equal(early.isError, true);
+    assert.match(early.content[0].text, /queued to be created/);
+    assert.match(early.content[0].text, /don't retry now/);
+    const unknown = await call("add_class", { subject: "Estadística", weekday: "lunes", start: "9:00", end: "10:00", schedule: "Verano" });
+    assert.equal(unknown.isError, true);
+    assert.match(unknown.content[0].text, /set_schedule with create: true/);
+
     // Add class with explicit from/until bounds and schedule target.
     const boundedClass = await call("add_class", {
       subject: "Estadística",
