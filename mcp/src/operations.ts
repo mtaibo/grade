@@ -968,7 +968,7 @@ async function explainMissingSchedule(message: string, db: D1Database, channelId
       "(when the user opens Grade; see list_changes). Its classes can't be added before that: don't retry now, " +
       "tell the user to open Grade, then add them.";
   }
-  return `${message} To make a new timetable: set_schedule with create: true, name, start_date and end_date ` +
+  return `${message} To make a new timetable: edit_schedule with action: 'configure' (or set_schedule) with create: true, name, start_date and end_date ` +
     "(it exists once the Grade app applies it; add its classes after that).";
 }
 

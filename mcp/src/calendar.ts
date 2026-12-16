@@ -1,5 +1,5 @@
 import { authenticateWriter, jsonResponse } from "./channels.ts";
-import { randomToken, randomUUID, readTextLimited, sha256Hex } from "./crypto.ts";
+import { matchesIfNoneMatch, randomToken, randomUUID, readTextLimited, sha256Hex } from "./crypto.ts";
 import type { D1Database } from "./types.ts";
 
 // Subscribable calendars: a user can have several (one with everything, one with the timetable
@@ -123,7 +123,7 @@ export async function handleGetFeed(
       });
     }
     const etag = `"${meta.updated_at ?? 0}"`;
-    if (ifNoneMatch === etag) {
+    if (matchesIfNoneMatch(ifNoneMatch, etag)) {
       return new Response(null, { status: 304, headers: { ETag: etag, "Cache-Control": "no-cache" } });
     }
   }

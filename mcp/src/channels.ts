@@ -2,6 +2,7 @@ import {
   checkRateLimit,
   clientIp,
   formatPairingCode,
+  matchesIfNoneMatch,
   randomPairingCode,
   randomToken,
   randomUUID,
@@ -222,7 +223,7 @@ export async function handleGetSnapshot(
       return jsonResponse({ error: "no_snapshot" }, 404);
     }
     const etag = `"${meta.updated_at ?? 0}"`;
-    if (ifNoneMatch === etag) {
+    if (matchesIfNoneMatch(ifNoneMatch, etag)) {
       return new Response(null, {
         status: 304,
         headers: { ETag: etag, "Cache-Control": "no-store" },

@@ -71,6 +71,18 @@ export function safeDecodeURIComponent(value: string): string | null {
   }
 }
 
+/** RFC 9110 §13.1.2 weak ETag comparison (handles Cloudflare's `W/` prefix on compressed responses). */
+export function matchesIfNoneMatch(header: string | null, etag: string): boolean {
+  if (!header) return false;
+  const stripWeak = (tag: string) =>
+    tag.startsWith("W/") || tag.startsWith("w/") ? tag.slice(2).trim() : tag;
+  const target = stripWeak(etag);
+  return header.split(",").some((part) => {
+    const trimmed = part.trim();
+    return trimmed === "*" || stripWeak(trimmed) === target;
+  });
+}
+
 export function clientIp(request: Request): string {
   const cf = request.headers.get("CF-Connecting-IP")?.trim();
   if (cf) return cf.slice(0, 64);

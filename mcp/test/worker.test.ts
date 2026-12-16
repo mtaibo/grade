@@ -592,6 +592,15 @@ describe("grade-mcp worker", () => {
     );
     assert.equal(notModified.status, 304);
 
+    // Weak ETag (as rewritten by Cloudflare gzip compression) must also match for 304.
+    const weakNotModified = await req(
+      env,
+      "/api/snapshot",
+      { headers: { Authorization: `Bearer ${personalToken}`, "If-None-Match": `W/${etag}` } },
+      now,
+    );
+    assert.equal(weakNotModified.status, 304);
+
     // Token list shows the personal token with lastUsedAt populated and never exposes the raw token.
     const listRes = await (
       await req(env, "/api/tokens", { headers: { Authorization: `Bearer ${writeToken}` } }, now)
@@ -811,7 +820,7 @@ describe("grade-mcp worker", () => {
     assert.match(early.content[0].text, /don't retry now/);
     const unknown = await call("add_class", { subject: "Estadística", weekday: "lunes", start: "9:00", end: "10:00", schedule: "Verano" });
     assert.equal(unknown.isError, true);
-    assert.match(unknown.content[0].text, /set_schedule with create: true/);
+    assert.match(unknown.content[0].text, /edit_schedule.*create: true/);
 
     // Add class with explicit from/until bounds and schedule target.
     const boundedClass = await call("add_class", {
