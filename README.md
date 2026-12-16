@@ -1,174 +1,109 @@
-<div align="center">
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="./assets/hero-dark.svg" />
+  <source media="(prefers-color-scheme: light)" srcset="./assets/hero-light.svg" />
+  <img alt="Grade — Knowing what you actually need on the final." src="./assets/hero-light.svg" width="640" />
+</picture>
 
-# 🧮 Grade
+<p>
+  <a href="https://apps.apple.com/es/app/grade/id6829423794"><strong>App Store</strong></a> &nbsp;·&nbsp;
+  <a href="https://grade.migueltaibo.com">Website</a> &nbsp;·&nbsp;
+  <a href="https://www.migueltaibo.com/grade">Read more</a>
+</p>
 
-**A tracker for your subjects, grades and assignments.**
+A native iPhone, Mac and Apple Watch app that models real university course guides as a typed evaluation tree — minimums, caps, formulas, best-N rules and ordinary/extraordinary sittings — and calculates the exact score needed on what's left. Private iCloud sync via CloudKit, with no accounts, ads or tracking. Live on the App Store (`v1.1` iOS / `v1.0` macOS), with class schedules, subscribable calendars and an opt-in remote MCP server in `main` for `v1.2`.
 
-<br/>
+## Why I built it
 
-![Version](https://img.shields.io/badge/version-1.1-brightgreen)
-![Made with](https://img.shields.io/badge/made%20with-Swift-orange)
-![Platform](https://img.shields.io/badge/platform-iOS%20%C2%B7%20macOS%20%C2%B7%20watchOS-lightgrey)
+Generic grade trackers assume simple weighted averages and break on real university evaluation rules: minimum exam thresholds that fail the subject or cap the grade at 4.9, dynamic weights dependent on continuous assessment, non-recoverable coursework and separate exam sittings.
 
-</div>
+- **Real evaluation rules** — every engine primitive comes from real university course guides; when a guide doesn't fit, the model evolves instead of approximating.
+- **One clear answer** — each subject shows your secured grade, best possible grade and what you need on pending items.
+- **Native Apple experience** — SwiftUI across iPhone, Mac (sidebar + menu bar) and Apple Watch, synced privately through your own iCloud via `CKSyncEngine`.
+- **Opt-in AI & calendar integration** — connect assistants over OAuth 2.1 MCP (`mcp.grade.migueltaibo.com`) or subscribe to colour-coded webcal feeds without forcing anyone onto an account.
 
----
+## What's inside
 
-Grade is a tracker for your subjects, grades, assignments and deadlines in one place, built to model **any** grading scheme instead of a generic one. It's my first project aimed at the App Store: a minimal version first, tested with real students, then grown into something I'd pay for myself.
-
-## Why I'm building it
-
-The grade-tracking apps that exist are generic agendas, usually in English, that don't understand how Spanish universities actually grade: minimum scores to average in, exam parts that exempt you from the final, non-recoverable coursework, ordinary and extraordinary sittings, weights that change depending on another part's grade.
-
-- **Validate fast** — a minimal version tested with real students before building months of features nobody asked for
-- **A real portfolio piece** — published, with real users, built with clean architecture, tests and native Apple frameworks
-- **Modest income** — free with a small paid tier, enough to cover the Apple Developer Program fee
-- **My own use** — I track my own subjects with it every day
-
-## The app
-
-For each subject, it answers one question: **"what do I need on the final?"**
-
-<table>
-<tr>
-<td width="50%" valign="top">
-
-### 📚 Subjects
-The home screen, one course at a time (switched from the title). A card per subject with the grade secured so far, a 0–10 bar from worst to best case with the pass mark, and what's still needed: "Necesitas un 4,2 en lo que falta".
-
-**SwiftUI · Observation**
-
-</td>
-<td width="50%" valign="top">
-
-### 📝 Subject
-Ordinary and extraordinary sittings, each with its exam date. One card per part showing its weight and the points it has earned, with an input that matches how the teacher grades it: points out of anything, a percentage, letters (A, B, C…), or a compact grid for many small tests.
-
-**SwiftUI**
-
-</td>
-</tr>
-<tr>
-<td width="50%" valign="top">
-
-### 🧩 Editor
-Reshape any subject to match its real syllabus: parts and nested groups, weights, how they combine (weighted average, sum, best N…), scale, pass mark, input style, whether a grade carries over to the extraordinary sitting, and due dates.
-
-**SwiftUI**
-
-</td>
-<td width="50%" valign="top">
-
-### 📅 Calendar
-A month view with a dot on every day something is due — lab hand-ins and both exam sittings — and the list of what's coming, each with the grade if it's in or how many days are left.
-
-**SwiftUI · UICalendarView**
-
-</td>
-</tr>
-<tr>
-<td width="50%" valign="top">
-
-### 🎓 Record
-The credit-weighted average and credits passed, over the subjects whose grades are all in.
-
-**SwiftUI**
-
-</td>
-<td width="50%" valign="top">
-
-### ⚙️ [`Engine`](Sources/Engine/)
-The calculation library: the evaluation tree, current grade, best case, pass status and grade needed (binary search). No UI dependency, value types only, tested against 9 real syllabi.
-
-**Swift Package · Swift Testing**
-
-</td>
-</tr>
-</table>
+| Component | What it does | Stack |
+|---|---|---|
+| **[`Sources/Engine/`](Sources/Engine/)** | Pure Swift evaluation tree (`Grade`, `Group`, `Formula`, `Alternatives`), minimums, caps, rounding and binary-search solver (`neededFraction`). Zero UI dependencies, value types only. | `Swift Package · Swift Testing` |
+| **[`App/`](App/)** | Native iPhone, Mac and Apple Watch targets: Subjects, Subject detail, visual Tree Editor, Class Schedules, Calendar, Academic Record, widgets and CloudKit sync. | `SwiftUI · CKSyncEngine · WatchConnectivity` |
+| **[`mcp/`](mcp/)** | Opt-in remote MCP server (11 tools, OAuth 2.1, pairing codes, scoped read/write tokens, dry-run evaluation edits) and subscribable webcal calendars on Cloudflare Workers + D1. | `TypeScript · Cloudflare Workers · D1` |
+| **[`web/`](web/)** | Product page at [grade.migueltaibo.com](https://grade.migueltaibo.com) with an interactive "what do you need" demo, plus privacy and support pages. | `HTML · CSS · Cloudflare Workers` |
+| **[`Tests/`](Tests/)** | 186+ Swift Testing cases across real course guides, invariant fuzzing and app model persistence/sync, plus Worker MCP tests. | `Swift Testing · Vitest` |
 
 ## Architecture
 
 ```
-┌─────────────────────── App (SwiftUI) ───────────────────────┐
-│  Calendar   ·   Subjects   ·   Subject / Editor   ·  Record  │
-│                         │                                   │
-│                 Library (@Observable)                       │
-│    courses → subjects → tree + grades per sitting           │
-│                 saved as one JSON file                      │
-└─────────────────────────┬───────────────────────────────────┘
-                          │  grades converted to each part's scale
-┌─────────────────────────▼───────────────────────────────────┐
-│  Engine (Swift Package, no SwiftUI)                         │
-│  Node tree: Grade · Group · Formula · Alternatives · …      │
-│  evaluate · neededFraction · status · minimums · caps       │
-└─────────────────────────────────────────────────────────────┘
+┌─────────────────────── App (iOS · macOS · watchOS) ───────────────────────┐
+│  Subjects · Subject / Editor · Schedules · Calendar · Record · Widgets    │
+│                                    │                                      │
+│                          Library (@Observable)                            │
+│              local JSON + private CloudKit (CKSyncEngine)                 │
+└──────────────────┬───────────────────────────────────┬────────────────────┘
+                   │ normalised grades                 │ opt-in sync (v1.2)
+┌──────────────────▼──────────────────┐  ┌─────────────▼────────────────────┐
+│  Engine (pure Swift Package)        │  │  mcp/ (Cloudflare Worker + D1)   │
+│  Node tree · evaluate · status      │  │  OAuth 2.1 MCP · webcal feeds    │
+│  neededFraction (binary search)     │  │  mcp.grade.migueltaibo.com       │
+└─────────────────────────────────────┘  └──────────────────────────────────┘
 ```
 
-The engine knows nothing about screens or storage: it takes a subject's tree and the grades entered so far and returns numbers. Everything about how a grade is typed (out of 2, 85 %, a "B") is converted in the app before it gets there. Each device keeps a local JSON file. CloudKit keeps it in the user's private iCloud, one record per subject, and the Apple Watch app gets the current study from the iPhone and sends grades back to it.
+The engine knows nothing about UI, storage or input formats — the app converts points, percentages, letter grades or test grids to normalised fractions before calling it. On Watch, WatchConnectivity keeps the active course in sync with the iPhone.
 
 ## How it works
 
 ```
-Syllabus (guía docente, PDF)
-        │  read the evaluation section
-        ▼
-Evaluation rules as JSON (guide/extracted/), citing the original text
-        │  build the tree in Swift
-        ▼
-Subject tree  ──►  tests with hand-calculated grades
+Course guide (guía docente)
         │
         ▼
-Grades entered (ordinary / extraordinary)
+Typed evaluation tree (Grade · Group · Formula · Alternatives · minimums · caps)
         │
-        ▼
-evaluate(pending = 0) → what you have     evaluate(pending = 1) → best case
-        │
-        ▼
-binary search over "same grade on everything pending" → what you need
+        ├── evaluate(pending = 0)  ──▶  grade secured so far
+        ├── evaluate(pending = 1)  ──▶  best possible grade
+        └── binary search over uniform pending score  ──▶  exact grade needed
 ```
 
-### Modelling real syllabi
+### Real-world rules and sittings
 
-Every rule found so far comes from an actual syllabus in [`guide/`](guide/): continuous weights that depend on another grade (`Formula`, e.g. Estadística's `P + C + 0.1 · (8 − C) · F`), minimums on one part that fail the subject regardless of the average (Sistemas Operativos), and minimums that cap the final grade at 4.5 or 4.9 (Diseño Software, Informática Básica). When a syllabus doesn't fit, the model changes instead of the syllabus being forced into it. The plan is to keep adding syllabi in batches until 10 in a row need no change. Decisions and open gaps are in [`docs/modelo.md`](docs/modelo.md) (in Spanish).
+The engine handles dependent weights (`Formula`, e.g. `P + C + 0.1 · (8 - C) · F`), hard minimums that fail the subject regardless of average, and cap minimums that clamp the final mark (e.g. `4.5` or `4.9`). Each subject stores both ordinary and extraordinary sittings, carrying over recoverable parts (such as labs) while resetting the exam.
 
-### Ordinary and extraordinary sittings
+### Remote MCP and subscribable calendars (`v1.2`)
 
-Each subject keeps both sittings' grades. In the extraordinary one, parts the syllabus keeps (labs, usually) carry over and can be overridden; the rest, usually the exam, starts empty. 🚧 Both sittings share one structure, so a syllabus that reweights the exam in the extraordinary sitting is approximated.
+Users who opt in can pair an AI assistant via an 8-character code and OAuth 2.1 (`read` or `read write` scopes) to query grades, upcoming deadlines and class schedules or propose evaluation/grade edits with dry-run previews and idempotent app sync. The same Worker also serves private read-only `.ics` webcal feeds (per filter and colour) directly into Apple Calendar.
 
 ## Tech stack
 
 | Layer | Technology |
 |---|---|
-| **Engine** | Swift Package, no SwiftUI/SwiftData dependency, value types |
-| **UI** | SwiftUI |
-| **Persistence** | Local JSON, synced through the private iCloud database with `CKSyncEngine` |
-| **Mac** | The iPhone's SwiftUI screens in a native macOS target, with a sidebar and a menu bar |
-| **Watch** | SwiftUI on watchOS, talking to the iPhone over WatchConnectivity |
-| **Project** | XcodeGen (`App/project.yml`), the `.xcodeproj` is generated |
-| **Tests** | Swift Testing: one suite per syllabus, every mix of evaluations against the engine's invariants, and the app's model (saving, backups, studies) run on the Mac |
+| **Engine** | Swift Package · value types · zero UI dependencies |
+| **Apps** | SwiftUI · Observation · iOS · macOS · watchOS · WidgetKit |
+| **Persistence & Sync** | Local JSON · CloudKit (`CKSyncEngine`) · WatchConnectivity |
+| **MCP & Calendars** | Cloudflare Workers · D1 (SQLite) · OAuth 2.1 · MCP · iCalendar |
+| **Project & Tests** | XcodeGen (`App/project.yml`) · Swift Testing (186+ tests) |
 
 ## How to run
 
 Requires Xcode and [XcodeGen](https://github.com/yonaskolb/XcodeGen).
 
 ```bash
-git clone https://github.com/mtaibo/grade.git
-cd grade
+git clone https://github.com/mtaibo/grade && cd grade
 make test                                              # engine and app model tests
 cp App/Config/Local.xcconfig.example App/Config/Local.xcconfig
-# set DEVELOPMENT_TEAM in Local.xcconfig to your Apple team ID
-make open                                              # generates and opens the Xcode project
-make device                                            # builds, installs and opens it on a paired iPhone
-make mac                                               # builds and opens the Mac app
-make testflight                                        # archives and uploads a build to App Store Connect
+# set DEVELOPMENT_TEAM in Local.xcconfig
+make open                                              # generate and open Grade.xcodeproj
+make device                                            # build, install and launch on paired iPhone
+make mac                                               # build and launch the Mac app
+make testflight                                        # archive and upload iOS + macOS builds
 ```
 
-### Website
-
-[`web/`](web/) is the small site at [grade.migueltaibo.com](https://grade.migueltaibo.com): what the app does, with a live "what do you need in the exam" example, plus the privacy policy and support pages the App Store asks for. Plain HTML and CSS served by Cloudflare as a Worker's static assets ([`web/wrangler.jsonc`](web/wrangler.jsonc), security headers in [`web/site/_headers`](web/site/_headers)): every push to `main` that touches `web/` deploys it, and nothing else in the repo does. To see it locally:
+Website and MCP Worker locally:
 
 ```bash
-make web                                               # cd web && npx wrangler dev, at localhost:8787
+make web                                               # grade.migueltaibo.com at localhost:8787
+make mcp                                               # mcp.grade.migueltaibo.com locally via Wrangler
+make mcp-test                                          # run Worker tests
 ```
 
-The full brief and roadmap are in [`guide/proyect.md`](guide/proyect.md) (in Spanish). The first milestone is a TestFlight build tried with ~20 students before the January exams.
+---
+
+<sub>Part of <a href="https://www.migueltaibo.com">migueltaibo.com</a> &nbsp;·&nbsp; <a href="https://github.com/mtaibo">GitHub</a> &nbsp;·&nbsp; <a href="https://apps.apple.com/es/app/grade/id6829423794">App Store</a> &nbsp;·&nbsp; <a href="https://grade.migueltaibo.com">grade.migueltaibo.com</a></sub>
