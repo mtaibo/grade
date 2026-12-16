@@ -1,109 +1,107 @@
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="./assets/hero-dark.svg" />
   <source media="(prefers-color-scheme: light)" srcset="./assets/hero-light.svg" />
-  <img alt="Grade — Knowing what you actually need on the final." src="./assets/hero-light.svg" width="640" />
+  <img alt="Grade: Knowing what you actually need on the final." src="./assets/hero-light.svg" width="840" />
 </picture>
 
 <p>
   <a href="https://apps.apple.com/es/app/grade/id6829423794"><strong>App Store</strong></a> &nbsp;·&nbsp;
-  <a href="https://grade.migueltaibo.com">Website</a> &nbsp;·&nbsp;
-  <a href="https://www.migueltaibo.com/grade">Read more</a>
+  <a href="https://grade.migueltaibo.com">grade.migueltaibo.com</a> &nbsp;·&nbsp;
+  <a href="https://www.migueltaibo.com/grade">migueltaibo.com/grade</a>
 </p>
 
-A native iPhone, Mac and Apple Watch app that models real university course guides as a typed evaluation tree — minimums, caps, formulas, best-N rules and ordinary/extraordinary sittings — and calculates the exact score needed on what's left. Private iCloud sync via CloudKit, with no accounts, ads or tracking. Live on the App Store (`v1.1` iOS / `v1.0` macOS), with class schedules, subscribable calendars and an opt-in remote MCP server in `main` for `v1.2`.
+A native iPhone, Mac and Apple Watch app that models real university course guides as a typed evaluation tree (minimums, caps, formulas, best-N rules and ordinary/extraordinary sittings) and calculates the exact score needed on what is left. Live on the App Store (`v1.1` iOS / `v1.0` macOS) with class schedules, subscribable calendars and an opt-in remote MCP server in `main` for `v1.2`.
+
+<p>
+  <sub>
+    <strong>Contents</strong> &nbsp;·&nbsp;
+    <a href="#why-i-built-it">Why I built it</a> &nbsp;·&nbsp;
+    <a href="#what-it-does">What it does</a> &nbsp;·&nbsp;
+    <a href="#architecture">Architecture</a> &nbsp;·&nbsp;
+    <a href="#how-it-was-built">How it was built</a> &nbsp;·&nbsp;
+    <a href="#how-to-run">How to run</a>
+  </sub>
+</p>
 
 ## Why I built it
 
-Generic grade trackers assume simple weighted averages and break on real university evaluation rules: minimum exam thresholds that fail the subject or cap the grade at 4.9, dynamic weights dependent on continuous assessment, non-recoverable coursework and separate exam sittings.
+Generic grade trackers assume simple weighted averages and break on real university evaluation rules like hard exam minimums, 4.9 grade caps and dependent formulas.
 
-- **Real evaluation rules** — every engine primitive comes from real university course guides; when a guide doesn't fit, the model evolves instead of approximating.
-- **One clear answer** — each subject shows your secured grade, best possible grade and what you need on pending items.
-- **Native Apple experience** — SwiftUI across iPhone, Mac (sidebar + menu bar) and Apple Watch, synced privately through your own iCloud via `CKSyncEngine`.
-- **Opt-in AI & calendar integration** — connect assistants over OAuth 2.1 MCP (`mcp.grade.migueltaibo.com`) or subscribe to colour-coded webcal feeds without forcing anyone onto an account.
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="./assets/why-dark.svg" />
+  <source media="(prefers-color-scheme: light)" srcset="./assets/why-light.svg" />
+  <img alt="Why Grade was built: real evaluation rules, one clear answer, private Apple native, opt-in AI and calendars." src="./assets/why-light.svg" width="840" />
+</picture>
 
-## What's inside
+For App Store screens, design notes and the full write-up, see [migueltaibo.com/grade](https://www.migueltaibo.com/grade).
 
-| Component | What it does | Stack |
-|---|---|---|
-| **[`Sources/Engine/`](Sources/Engine/)** | Pure Swift evaluation tree (`Grade`, `Group`, `Formula`, `Alternatives`), minimums, caps, rounding and binary-search solver (`neededFraction`). Zero UI dependencies, value types only. | `Swift Package · Swift Testing` |
-| **[`App/`](App/)** | Native iPhone, Mac and Apple Watch targets: Subjects, Subject detail, visual Tree Editor, Class Schedules, Calendar, Academic Record, widgets and CloudKit sync. | `SwiftUI · CKSyncEngine · WatchConnectivity` |
-| **[`mcp/`](mcp/)** | Opt-in remote MCP server (11 tools, OAuth 2.1, pairing codes, scoped read/write tokens, dry-run evaluation edits) and subscribable webcal calendars on Cloudflare Workers + D1. | `TypeScript · Cloudflare Workers · D1` |
-| **[`web/`](web/)** | Product page at [grade.migueltaibo.com](https://grade.migueltaibo.com) with an interactive "what do you need" demo, plus privacy and support pages. | `HTML · CSS · Cloudflare Workers` |
-| **[`Tests/`](Tests/)** | 186+ Swift Testing cases across real course guides, invariant fuzzing and app model persistence/sync, plus Worker MCP tests. | `Swift Testing · Vitest` |
+## What it does
+
+Enter a subject's real evaluation tree once. Grade normalizes points, percentages, letters or test grids and computes secured grade, best case and exact target score via binary search.
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="./assets/flow-dark.svg" />
+  <source media="(prefers-color-scheme: light)" srcset="./assets/flow-light.svg" />
+  <img alt="How Grade works: course rules to pure Swift tree engine, Apple native apps, and opt-in MCP plus webcal feeds." src="./assets/flow-light.svg" width="840" />
+</picture>
+
+<br/>
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="./assets/pillars-dark.svg" />
+  <source media="(prefers-color-scheme: light)" srcset="./assets/pillars-light.svg" />
+  <img alt="Grade capabilities: Evaluation Engine, Apple Apps, and Remote MCP plus calendar feeds." src="./assets/pillars-light.svg" width="840" />
+</picture>
 
 ## Architecture
 
-```
-┌─────────────────────── App (iOS · macOS · watchOS) ───────────────────────┐
-│  Subjects · Subject / Editor · Schedules · Calendar · Record · Widgets    │
-│                                    │                                      │
-│                          Library (@Observable)                            │
-│              local JSON + private CloudKit (CKSyncEngine)                 │
-└──────────────────┬───────────────────────────────────┬────────────────────┘
-                   │ normalised grades                 │ opt-in sync (v1.2)
-┌──────────────────▼──────────────────┐  ┌─────────────▼────────────────────┐
-│  Engine (pure Swift Package)        │  │  mcp/ (Cloudflare Worker + D1)   │
-│  Node tree · evaluate · status      │  │  OAuth 2.1 MCP · webcal feeds    │
-│  neededFraction (binary search)     │  │  mcp.grade.migueltaibo.com       │
-└─────────────────────────────────────┘  └──────────────────────────────────┘
-```
+The pure Swift `Engine` has zero UI or storage dependencies. Local JSON persists on device and syncs privately through `CKSyncEngine`. In `v1.2`, an optional Cloudflare Worker (`mcp/`) adds OAuth 2.1 AI access and read-only `.ics` calendar feeds without requiring an account for normal app use.
 
-The engine knows nothing about UI, storage or input formats — the app converts points, percentages, letter grades or test grids to normalised fractions before calling it. On Watch, WatchConnectivity keeps the active course in sync with the iPhone.
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="./assets/architecture-dark.svg" />
+  <source media="(prefers-color-scheme: light)" srcset="./assets/architecture-light.svg" />
+  <img alt="Grade repository architecture across Engine, App, mcp, web and Tests." src="./assets/architecture-light.svg" width="840" />
+</picture>
 
-## How it works
+<p>
+  <sub>
+    <strong>Browse</strong> &nbsp;·&nbsp;
+    <a href="Sources/Engine/">Sources/Engine</a> &nbsp;·&nbsp;
+    <a href="App/">App</a> &nbsp;·&nbsp;
+    <a href="mcp/">mcp</a> &nbsp;·&nbsp;
+    <a href="web/">web</a> &nbsp;·&nbsp;
+    <a href="Tests/">Tests</a>
+  </sub>
+</p>
 
-```
-Course guide (guía docente)
-        │
-        ▼
-Typed evaluation tree (Grade · Group · Formula · Alternatives · minimums · caps)
-        │
-        ├── evaluate(pending = 0)  ──▶  grade secured so far
-        ├── evaluate(pending = 1)  ──▶  best possible grade
-        └── binary search over uniform pending score  ──▶  exact grade needed
-```
+## How it was built
 
-### Real-world rules and sittings
-
-The engine handles dependent weights (`Formula`, e.g. `P + C + 0.1 · (8 - C) · F`), hard minimums that fail the subject regardless of average, and cap minimums that clamp the final mark (e.g. `4.5` or `4.9`). Each subject stores both ordinary and extraordinary sittings, carrying over recoverable parts (such as labs) while resetting the exam.
-
-### Remote MCP and subscribable calendars (`v1.2`)
-
-Users who opt in can pair an AI assistant via an 8-character code and OAuth 2.1 (`read` or `read write` scopes) to query grades, upcoming deadlines and class schedules or propose evaluation/grade edits with dry-run previews and idempotent app sync. The same Worker also serves private read-only `.ics` webcal feeds (per filter and colour) directly into Apple Calendar.
-
-## Tech stack
-
-| Layer | Technology |
-|---|---|
-| **Engine** | Swift Package · value types · zero UI dependencies |
-| **Apps** | SwiftUI · Observation · iOS · macOS · watchOS · WidgetKit |
-| **Persistence & Sync** | Local JSON · CloudKit (`CKSyncEngine`) · WatchConnectivity |
-| **MCP & Calendars** | Cloudflare Workers · D1 (SQLite) · OAuth 2.1 · MCP · iCalendar |
-| **Project & Tests** | XcodeGen (`App/project.yml`) · Swift Testing (186+ tests) |
+Grade started in October 2026 as my first App Store product and grew across 215+ commits from a pure Swift evaluation engine into a three-platform Apple app (`v1.1` live on the App Store). Every rule in the engine came from real UDC course guides, and `v1.2` expanded it with schedules, calendars and a hardened 11-tool MCP server built iteratively with Claude and Antigravity.
 
 ## How to run
 
-Requires Xcode and [XcodeGen](https://github.com/yonaskolb/XcodeGen).
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="./assets/run-app-dark.svg" />
+  <source media="(prefers-color-scheme: light)" srcset="./assets/run-app-light.svg" />
+  <img alt="01 Apple App: run tests, configure team ID, and launch on Mac or iPhone." src="./assets/run-app-light.svg" width="840" />
+</picture>
 
 ```bash
-git clone https://github.com/mtaibo/grade && cd grade
-make test                                              # engine and app model tests
-cp App/Config/Local.xcconfig.example App/Config/Local.xcconfig
-# set DEVELOPMENT_TEAM in Local.xcconfig
-make open                                              # generate and open Grade.xcodeproj
-make device                                            # build, install and launch on paired iPhone
-make mac                                               # build and launch the Mac app
-make testflight                                        # archive and upload iOS + macOS builds
+git clone https://github.com/mtaibo/grade && cd grade && make test
 ```
 
-Website and MCP Worker locally:
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="./assets/run-web-dark.svg" />
+  <source media="(prefers-color-scheme: light)" srcset="./assets/run-web-light.svg" />
+  <img alt="02 Site and MCP Worker: preview grade.migueltaibo.com or run the MCP Worker locally." src="./assets/run-web-light.svg" width="840" />
+</picture>
 
 ```bash
-make web                                               # grade.migueltaibo.com at localhost:8787
-make mcp                                               # mcp.grade.migueltaibo.com locally via Wrangler
-make mcp-test                                          # run Worker tests
+make web
 ```
+
+Download on the **[App Store](https://apps.apple.com/es/app/grade/id6829423794)** or visit **[grade.migueltaibo.com](https://grade.migueltaibo.com)**. Full project overview at **[migueltaibo.com/grade](https://www.migueltaibo.com/grade)**.
 
 ---
 
-<sub>Part of <a href="https://www.migueltaibo.com">migueltaibo.com</a> &nbsp;·&nbsp; <a href="https://github.com/mtaibo">GitHub</a> &nbsp;·&nbsp; <a href="https://apps.apple.com/es/app/grade/id6829423794">App Store</a> &nbsp;·&nbsp; <a href="https://grade.migueltaibo.com">grade.migueltaibo.com</a></sub>
+<sub>Part of <a href="https://www.migueltaibo.com">migueltaibo.com</a> &nbsp;·&nbsp; <a href="https://github.com/mtaibo">GitHub</a> &nbsp;·&nbsp; <a href="https://apps.apple.com/es/app/grade/id6829423794">App Store</a></sub>

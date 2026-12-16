@@ -1,0 +1,21 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 840 192" width="840" height="192" role="img" aria-label="Why Grade was built">
+  <rect x="0.5" y="0.5" width="839" height="191" rx="12" fill="#fafafa" stroke="#d6dae2" stroke-width="1" />
+  <line x1="0.5" y1="96" x2="839.5" y2="96" stroke="#d6dae2" stroke-width="1" />
+  <line x1="420" y1="0.5" x2="420" y2="191.5" stroke="#d6dae2" stroke-width="1" />
+  <text x="24" y="28" fill="#2457d6" font-family="ui-monospace, 'SFMono-Regular', Menlo, Consolas, monospace" font-size="11" font-weight="600">01</text>
+  <text x="24" y="49" fill="#101113" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'Inter', 'Helvetica Neue', Arial, sans-serif" font-size="15" font-weight="600" letter-spacing="-0.2">Real evaluation rules</text>
+  <text x="24" y="69" fill="#525660" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Inter', 'Helvetica Neue', Arial, sans-serif" font-size="12.5">Models minimums, grade caps, formulas,</text>
+  <text x="24" y="84" fill="#525660" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Inter', 'Helvetica Neue', Arial, sans-serif" font-size="12.5">best-N rules and two exam sittings.</text>
+  <text x="444" y="28" fill="#2457d6" font-family="ui-monospace, 'SFMono-Regular', Menlo, Consolas, monospace" font-size="11" font-weight="600">02</text>
+  <text x="444" y="49" fill="#101113" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'Inter', 'Helvetica Neue', Arial, sans-serif" font-size="15" font-weight="600" letter-spacing="-0.2">One clear answer</text>
+  <text x="444" y="69" fill="#525660" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Inter', 'Helvetica Neue', Arial, sans-serif" font-size="12.5">Shows secured grade, best case and the</text>
+  <text x="444" y="84" fill="#525660" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Inter', 'Helvetica Neue', Arial, sans-serif" font-size="12.5">exact mark needed on pending items.</text>
+  <text x="24" y="123" fill="#2457d6" font-family="ui-monospace, 'SFMono-Regular', Menlo, Consolas, monospace" font-size="11" font-weight="600">03</text>
+  <text x="24" y="144" fill="#101113" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'Inter', 'Helvetica Neue', Arial, sans-serif" font-size="15" font-weight="600" letter-spacing="-0.2">Private Apple native</text>
+  <text x="24" y="164" fill="#525660" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Inter', 'Helvetica Neue', Arial, sans-serif" font-size="12.5">SwiftUI on iPhone, Mac and Watch with</text>
+  <text x="24" y="179" fill="#525660" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Inter', 'Helvetica Neue', Arial, sans-serif" font-size="12.5">private CloudKit sync, no ads or accounts.</text>
+  <text x="444" y="123" fill="#2457d6" font-family="ui-monospace, 'SFMono-Regular', Menlo, Consolas, monospace" font-size="11" font-weight="600">04</text>
+  <text x="444" y="144" fill="#101113" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'Inter', 'Helvetica Neue', Arial, sans-serif" font-size="15" font-weight="600" letter-spacing="-0.2">Opt-in AI &amp; calendars</text>
+  <text x="444" y="164" fill="#525660" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Inter', 'Helvetica Neue', Arial, sans-serif" font-size="12.5">Optional OAuth 2.1 MCP connector and</text>
+  <text x="444" y="179" fill="#525660" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Inter', 'Helvetica Neue', Arial, sans-serif" font-size="12.5">colour-coded webcal feeds in v1.2.</text>
+</svg>

@@ -1,0 +1,20 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 840 215" width="840" height="215" role="img" aria-label="Grade capabilities">
+  <rect x="0.5" y="0.5" width="839" height="214" rx="12" fill="#fafafa" stroke="#d6dae2" stroke-width="1" />
+  <text x="24" y="24" fill="#838894" font-family="ui-monospace, 'SFMono-Regular', Menlo, Consolas, monospace" font-size="10" font-weight="600" letter-spacing="0.5">CAPABILITY</text>
+  <text x="232" y="24" fill="#838894" font-family="ui-monospace, 'SFMono-Regular', Menlo, Consolas, monospace" font-size="10" font-weight="600" letter-spacing="0.5">WHAT YOU GET</text>
+  <line x1="0.5" y1="36" x2="839.5" y2="36" stroke="#d6dae2" stroke-width="1" />
+  <text x="24" y="61" fill="#101113" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'Inter', 'Helvetica Neue', Arial, sans-serif" font-size="14" font-weight="600" letter-spacing="-0.15">Evaluation Engine</text>
+  <text x="24" y="78" fill="#2457d6" font-family="ui-monospace, 'SFMono-Regular', Menlo, Consolas, monospace" font-size="10.5">Sources/Engine · Swift</text>
+  <text x="232" y="61" fill="#525660" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Inter', 'Helvetica Neue', Arial, sans-serif" font-size="12.5">Pure value-type tree (Grade, Group, Formula, Alternatives) with binary</text>
+  <text x="232" y="78" fill="#525660" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Inter', 'Helvetica Neue', Arial, sans-serif" font-size="12.5">search over uniform pending scores, tested against real university guides.</text>
+  <line x1="24" y1="95" x2="816" y2="95" stroke="#e6e8ee" stroke-width="1" />
+  <text x="24" y="120" fill="#101113" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'Inter', 'Helvetica Neue', Arial, sans-serif" font-size="14" font-weight="600" letter-spacing="-0.15">Apple Apps</text>
+  <text x="24" y="137" fill="#2457d6" font-family="ui-monospace, 'SFMono-Regular', Menlo, Consolas, monospace" font-size="10.5">iOS · macOS · watchOS</text>
+  <text x="232" y="120" fill="#525660" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Inter', 'Helvetica Neue', Arial, sans-serif" font-size="12.5">Subjects, visual Tree Editor, Class Schedules, Calendar, Academic Record</text>
+  <text x="232" y="137" fill="#525660" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Inter', 'Helvetica Neue', Arial, sans-serif" font-size="12.5">and widgets synced via private iCloud (CKSyncEngine) and WatchConnectivity.</text>
+  <line x1="24" y1="154" x2="816" y2="154" stroke="#e6e8ee" stroke-width="1" />
+  <text x="24" y="179" fill="#101113" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'Inter', 'Helvetica Neue', Arial, sans-serif" font-size="14" font-weight="600" letter-spacing="-0.15">Remote MCP &amp; Feeds</text>
+  <text x="24" y="196" fill="#2457d6" font-family="ui-monospace, 'SFMono-Regular', Menlo, Consolas, monospace" font-size="10.5">mcp.grade.migueltaibo.com</text>
+  <text x="232" y="179" fill="#525660" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Inter', 'Helvetica Neue', Arial, sans-serif" font-size="12.5">Opt-in Cloudflare Worker + D1 serving 11 OAuth 2.1 AI tools (read/write</text>
+  <text x="232" y="196" fill="#525660" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Inter', 'Helvetica Neue', Arial, sans-serif" font-size="12.5">with dry-run previews) and subscribable read-only .ics calendars.</text>
+</svg>
