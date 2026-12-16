@@ -205,4 +205,75 @@ struct AIEvaluationEditingTests {
         #expect(restored.entries["Prácticas"]?.value == 9)
         #expect(restored.entries["Examen"]?.value == 7)
     }
+
+    @MainActor @Test func addItemResolvesSiblingMinimumAndSetEvaluationPreservesRenamedBonus() throws {
+        let library = Self.makeLibrary()
+        let root = Node.group(Group(
+            name: "Redes",
+            combination: .weightedAverage,
+            children: [
+                WeightedChild(weight: 0.4, node: .grade(Grade(name: "Prácticas"))),
+                WeightedChild(weight: 0.6, node: .grade(Grade(name: "Examen", isFinalExam: true))),
+            ]
+        ))
+        let subjectID = library.addSubject(Subject(name: "Redes", ectsCredits: 6, root: root), year: 2, term: 3)
+        var record = try #require(library.record(id: subjectID))
+
+        // Adding a new grade with weight_goes_to targeting an existing sibling must resolve cleanly.
+        try AIEvaluationEditing.addItem(
+            AIAddItemSpec(
+                parentID: "root",
+                parentName: "Redes",
+                item: AIEvaluationNodeSpec(
+                    kind: "grade",
+                    name: "Parcial",
+                    weight: 0.2,
+                    minimum: AIMinimumSpec(threshold: 4, consequence: "weight_goes_to", target: "Examen")
+                ),
+                siblingWeights: ["Prácticas": 0.3, "Examen": 0.5]
+            ),
+            on: &record,
+            session: .ordinary
+        )
+
+        let added = try #require(record.subject.root.asGroup?.children.first { $0.node.title == "Parcial" })
+        let examID = try #require(record.subject.root.asGroup?.children.first { $0.node.title == "Examen" }?.id)
+        #expect(added.node.asGrade?.minimum == Minimum(threshold: 4, consequence: .weightGoesTo(examID)))
+
+        // Adding a bonus, entering a grade, then renaming it in setEvaluation preserves the grade.
+        try AIEvaluationEditing.addItem(
+            AIAddItemSpec(
+                parentID: "root",
+                parentName: "Redes",
+                item: AIEvaluationNodeSpec(kind: "bonus", name: "Extra", weight: 0, scaleMax: 1, parentCap: 10),
+                siblingWeights: nil
+            ),
+            on: &record,
+            session: .ordinary
+        )
+        library.update(record)
+        library.setEntry(GradeEntry(value: 0.8, outOf: 1), forLeaf: "Extra", in: subjectID, session: .ordinary)
+
+        let snap = library.aiSnapshot(now: ScheduleTests.day(11, 1))
+        let subj = try #require(snap.courses.flatMap(\.subjects).first { $0.id == subjectID })
+        let bonusID = try #require(subj.ordinary.evaluation.children?.first { $0.kind == "bonus" }?.id)
+        let examSnapID = try #require(subj.ordinary.evaluation.children?.first { $0.name == "Examen" }?.id)
+
+        var updated = try #require(library.record(id: subjectID))
+        try AIEvaluationEditing.setEvaluation(
+            AIEvaluationNodeSpec(
+                kind: "group",
+                name: "Redes",
+                combination: "weightedAverage",
+                children: [
+                    AIEvaluationNodeSpec(id: examSnapID, kind: "grade", name: "Examen", weight: 1.0, isFinalExam: true),
+                    AIEvaluationNodeSpec(id: bonusID, kind: "bonus", name: "Participación", weight: 0, scaleMax: 1, parentCap: 10),
+                ]
+            ),
+            on: &updated,
+            session: .ordinary
+        )
+        #expect(updated.entries["Participación"]?.value == 0.8)
+        #expect(updated.entries["Extra"] == nil)
+    }
 }

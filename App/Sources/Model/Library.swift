@@ -534,21 +534,31 @@ final class Library {
         mutateRecord(recordID) { $0.mutesAlerts = mutes }
     }
 
-    func setGradeDate(_ date: Date?, forLeaf leaf: String, in recordID: SubjectRecord.ID) {
+    func setGradeDate(_ date: Date?, forLeaf leaf: String, in recordID: SubjectRecord.ID, session: Convocatoria = .ordinary) {
         mutateRecord(recordID) { record in
-            record.subject.root.updateGrades { grade in
+            let update: (inout Grade) -> Void = { grade in
                 guard grade.name == leaf else { return }
                 grade.endDate = Self.shifted(grade.endDate, from: grade.date, to: date)
                 grade.date = date
             }
+            if session == .extraordinary, record.extraordinaryRoot != nil {
+                record.extraordinaryRoot?.updateGrades(update)
+            } else {
+                record.subject.root.updateGrades(update)
+            }
         }
     }
 
-    func setGradeEndDate(_ end: Date?, forLeaf leaf: String, in recordID: SubjectRecord.ID) {
+    func setGradeEndDate(_ end: Date?, forLeaf leaf: String, in recordID: SubjectRecord.ID, session: Convocatoria = .ordinary) {
         mutateRecord(recordID) { record in
-            record.subject.root.updateGrades { grade in
+            let update: (inout Grade) -> Void = { grade in
                 guard grade.name == leaf, let start = grade.date else { return }
                 grade.endDate = end.map { max($0, start) }
+            }
+            if session == .extraordinary, record.extraordinaryRoot != nil {
+                record.extraordinaryRoot?.updateGrades(update)
+            } else {
+                record.subject.root.updateGrades(update)
             }
         }
     }

@@ -94,11 +94,22 @@ export function handleIconAsset(request: Request, path: string): Response | null
       "Content-Type": contentType,
       "Content-Length": String(bytes.byteLength),
       "Cache-Control": "public, max-age=86400",
+      "X-Content-Type-Options": "nosniff",
     },
   });
 }
 
+function escapeHtml(text: string): string {
+  return text
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
+}
+
 export function handleRootPage(request: Request, origin: string): Response {
+  const safeOrigin = escapeHtml(origin);
   const html = `<!doctype html>
 <html lang="es">
 <head>
@@ -111,7 +122,7 @@ export function handleRootPage(request: Request, origin: string): Response {
   <link rel="icon" href="/icon.png" type="image/png" sizes="256x256" />
   <link rel="apple-touch-icon" href="/apple-touch-icon.png" sizes="180x180" />
   <meta property="og:title" content="Grade MCP" />
-  <meta property="og:image" content="${origin}/icon.png" />
+  <meta property="og:image" content="${safeOrigin}/icon.png" />
   <style>
     :root {
       color-scheme: light dark;
@@ -157,7 +168,7 @@ export function handleRootPage(request: Request, origin: string): Response {
       <img src="/icon.png" alt="Grade" width="40" height="40" />
       <h1>Grade MCP</h1>
     </div>
-    <p>Servidor MCP remoto para conectar Grade con tus IAs desde <code>${origin}/mcp</code>.</p>
+    <p>Servidor MCP remoto para conectar Grade con tus IAs desde <code>${safeOrigin}/mcp</code>.</p>
     <a href="https://grade.migueltaibo.com">grade.migueltaibo.com</a>
   </main>
 </body>
@@ -167,6 +178,8 @@ export function handleRootPage(request: Request, origin: string): Response {
     headers: {
       "Content-Type": "text/html; charset=utf-8",
       "Cache-Control": "public, max-age=3600",
+      "X-Content-Type-Options": "nosniff",
+      "Referrer-Policy": "no-referrer",
       "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'; img-src 'self'; frame-ancestors 'none'",
     },
   });

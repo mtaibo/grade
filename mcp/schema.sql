@@ -4,6 +4,7 @@ CREATE TABLE IF NOT EXISTS channels (
   id TEXT PRIMARY KEY,
   write_token_hash TEXT NOT NULL UNIQUE,
   snapshot_json TEXT,
+  allows_changes INTEGER,
   updated_at INTEGER,
   created_at INTEGER NOT NULL
 );
@@ -33,6 +34,7 @@ CREATE TABLE IF NOT EXISTS operations (
   applied_at INTEGER
 );
 CREATE INDEX IF NOT EXISTS idx_operations_channel ON operations(channel_id, status);
+CREATE INDEX IF NOT EXISTS idx_operations_channel_created ON operations(channel_id, created_at DESC);
 
 CREATE TABLE IF NOT EXISTS pairing_codes (
   code_hash TEXT PRIMARY KEY,
@@ -56,6 +58,7 @@ CREATE TABLE IF NOT EXISTS oauth_codes (
   client_name TEXT NOT NULL,
   redirect_uri TEXT NOT NULL,
   code_challenge TEXT NOT NULL,
+  scope TEXT NOT NULL DEFAULT 'read',
   expires_at INTEGER NOT NULL,
   created_at INTEGER NOT NULL
 );
@@ -67,7 +70,14 @@ CREATE TABLE IF NOT EXISTS oauth_tokens (
   client_id TEXT,
   name TEXT NOT NULL,
   kind TEXT NOT NULL CHECK (kind IN ('oauth', 'personal')),
+  scope TEXT NOT NULL DEFAULT 'read',
   created_at INTEGER NOT NULL,
   last_used_at INTEGER
 );
 CREATE INDEX IF NOT EXISTS idx_oauth_tokens_channel ON oauth_tokens(channel_id);
+
+CREATE TABLE IF NOT EXISTS rate_limits (
+  key TEXT PRIMARY KEY,
+  count INTEGER NOT NULL,
+  window_start INTEGER NOT NULL
+);

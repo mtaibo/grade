@@ -164,6 +164,12 @@ final class AIChanges {
         var applied = 0
         var outcomes: [(id: String, status: String, message: String?)] = []
         for operation in list.operations {
+            // Idempotency guard: if a previous poll already applied this operation locally
+            // before the server ACK succeeded, acknowledge it without applying a second time.
+            if log.contains(where: { $0.id == operation.id }) {
+                outcomes.append((operation.id, "applied", nil))
+                continue
+            }
             do {
                 let undo = try apply(operation)
                 record(Applied(id: operation.id, summary: operation.summary, clientName: operation.clientName, date: .now, undo: undo))
@@ -242,8 +248,14 @@ final class AIChanges {
             let date = try args.date.map(Self.localDate)
             let end = try args.end.map(Self.localDate)
             if let item = args.item {
-                library.setGradeDate(date, forLeaf: item, in: record.id)
-                library.setGradeEndDate(date == nil ? nil : end, forLeaf: item, in: record.id)
+                let isFinalExam = record.root(for: session).leaf(named: item)?.asGrade?.isFinalExam == true
+                if isFinalExam {
+                    library.setExamDate(date, for: session, in: record.id)
+                    library.setExamEndDate(date == nil ? nil : end, for: session, in: record.id)
+                } else {
+                    library.setGradeDate(date, forLeaf: item, in: record.id, session: session)
+                    library.setGradeEndDate(date == nil ? nil : end, forLeaf: item, in: record.id, session: session)
+                }
             } else {
                 library.setExamDate(date, for: session, in: record.id)
                 library.setExamEndDate(date == nil ? nil : end, for: session, in: record.id)

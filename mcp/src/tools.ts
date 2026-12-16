@@ -1,3 +1,4 @@
+import { fold } from "./crypto.ts";
 import type {
   AISnapshot,
   DateItem,
@@ -7,10 +8,18 @@ import type {
   SubjectItem,
 } from "./types.ts";
 
+export interface McpToolAnnotations {
+  readOnlyHint?: boolean;
+  destructiveHint?: boolean;
+  idempotentHint?: boolean;
+  openWorldHint?: boolean;
+}
+
 export interface McpToolDefinition {
   name: string;
   description: string;
   inputSchema: Record<string, unknown>;
+  annotations?: McpToolAnnotations;
 }
 
 export interface McpToolResult {
@@ -18,114 +27,77 @@ export interface McpToolResult {
   isError?: boolean;
 }
 
+const READ_ANNOTATIONS: McpToolAnnotations = {
+  readOnlyHint: true,
+  destructiveHint: false,
+  idempotentHint: true,
+  openWorldHint: false,
+};
+
 export const TOOL_DEFINITIONS: McpToolDefinition[] = [
   {
     name: "list_subjects",
     description:
-      "List subjects from Grade with their current secured grade, reachable range, pass status, needed average on pending parts, and verdict. Optionally filter by year or term.",
+      "List subjects (grade range, status, needed average, verdict) plus the overall/per-year academic record (GPA, credits). Filter by year/term or include archived studies.",
     inputSchema: {
       type: "object",
       properties: {
-        year: {
-          type: "integer",
-          description: "Filter by academic year (1, 2, 3...).",
-        },
-        term: {
-          type: "integer",
-          description:
-            "Filter by relative term within the year (1, 2...) or degree-wide term number. Year-long subjects are included when filtering by term.",
-        },
-        include_archived: {
-          type: "boolean",
-          description: "Include summaries of archived studies (default false).",
-        },
+        year: { type: "integer", description: "Academic year (1, 2…)." },
+        term: { type: "integer", description: "Relative or degree-wide term (year-long subjects included)." },
+        include_archived: { type: "boolean", description: "Include archived studies (default false)." },
       },
       additionalProperties: false,
     },
+    annotations: READ_ANNOTATIONS,
   },
   {
     name: "get_subject",
     description:
-      "Get full details of one subject: evaluation tree (groups, weights, formulas, minimums, recovery rules), entered grades, exam dates, annotations, and precomputed status/needed grade for ordinary and/or extraordinary sittings.",
+      "Full details of one subject: evaluation tree with stable node ids (keep ids when editing), entered grades, exam dates, notes, and needed grade.",
     inputSchema: {
       type: "object",
       properties: {
-        subject: {
-          type: "string",
-          description: "Subject name (exact or partial, case/accent-insensitive) or subject UUID.",
-        },
+        subject: { type: "string", description: "Subject name (exact or partial) or UUID." },
         session: {
           type: "string",
           enum: ["ordinary", "extraordinary", "both"],
-          description: "Which sitting to return (default: 'both').",
+          description: "Sitting to return (default 'both').",
         },
       },
       required: ["subject"],
       additionalProperties: false,
     },
+    annotations: READ_ANNOTATIONS,
   },
   {
     name: "upcoming_dates",
-    description:
-      "List upcoming (and optionally recent past) exams, quizzes, and assignment deadlines from Grade.",
+    description: "List upcoming (or recent past) exams, quizzes, and assignment deadlines.",
     inputSchema: {
       type: "object",
       properties: {
-        days: {
-          type: "integer",
-          description: "Days ahead to include (default 30, max 365).",
-        },
-        include_past_days: {
-          type: "integer",
-          description: "Also include dates from the last N days (default 0, max 365).",
-        },
-        subject: {
-          type: "string",
-          description: "Filter by subject name (partial, case/accent-insensitive).",
-        },
-        pending_only: {
-          type: "boolean",
-          description: "If true, exclude dates that already have a grade entered.",
-        },
+        days: { type: "integer", description: "Days ahead (default 30, max 365)." },
+        include_past_days: { type: "integer", description: "Days back to include (default 0, max 365)." },
+        subject: { type: "string", description: "Filter by subject name." },
+        pending_only: { type: "boolean", description: "Exclude already-graded items." },
       },
       additionalProperties: false,
     },
+    annotations: READ_ANNOTATIONS,
   },
   {
     name: "get_schedule",
     description:
-      "Get the class timetable (weekly classes, rooms, times, holidays/free days, and single-day overrides).",
+      "Get the class timetable (classes, rooms, times, free days, overrides). Pass 'date' ('YYYY-MM-DD') or 'day' ('hoy'/'today', 'mañana'/'tomorrow', weekday name) to resolve a specific day including free days and overrides.",
     inputSchema: {
       type: "object",
       properties: {
-        schedule: {
-          type: "string",
-          description:
-            "Schedule name or ID. If omitted, returns the currently active schedule.",
-        },
-        day: {
-          type: "string",
-          description:
-            "Filter classes to a specific weekday ('lunes'..'domingo', 'monday'..'sunday', 'hoy'/'today', 'mañana'/'tomorrow', or 1..7 where 1=Sunday, 2=Monday).",
-        },
+        schedule: { type: "string", description: "Schedule name or ID (default: active schedule)." },
+        date: { type: "string", description: "Exact calendar day 'YYYY-MM-DD' (resolves active classes, free days, and overrides)." },
+        day: { type: "string", description: "Weekday ('lunes'..'domingo', 'monday'..'sunday', 'hoy'/'today', 'mañana'/'tomorrow', or 1..7 where 1=Sun)." },
       },
       additionalProperties: false,
     },
-  },
-  {
-    name: "get_record",
-    description:
-      "Get the overall academic record: weighted average, passed and total credits, completed subjects per year, and optionally archived studies.",
-    inputSchema: {
-      type: "object",
-      properties: {
-        include_archived: {
-          type: "boolean",
-          description: "Include archived studies in the response (default true).",
-        },
-      },
-      additionalProperties: false,
-    },
+    annotations: READ_ANNOTATIONS,
   },
 ];
 
@@ -144,6 +116,7 @@ export function callTool(
       return handleUpcomingDates(args, snapshot, now);
     case "get_schedule":
       return handleGetSchedule(args, snapshot, now);
+    // Legacy alias kept for backwards compatibility with older clients.
     case "get_record":
       return handleGetRecord(args, snapshot);
     default:
@@ -155,8 +128,8 @@ function handleListSubjects(
   args: Record<string, unknown>,
   snapshot: AISnapshot,
 ): McpToolResult {
-  const yearFilter = typeof args.year === "number" ? Math.trunc(args.year) : undefined;
-  const termFilter = typeof args.term === "number" ? Math.trunc(args.term) : undefined;
+  const yearFilter = typeof args.year === "number" && Number.isFinite(args.year) ? Math.trunc(args.year) : undefined;
+  const termFilter = typeof args.term === "number" && Number.isFinite(args.term) ? Math.trunc(args.term) : undefined;
   const includeArchived = args.include_archived === true;
 
   const allSubjects = snapshot.courses.flatMap((course) => course.subjects);
@@ -170,21 +143,47 @@ function handleListSubjects(
   });
 
   const payload: Record<string, unknown> = {
-    study: snapshot.study,
+    study: {
+      name: snapshot.study.name,
+      institution: snapshot.study.institution,
+      studyType: snapshot.study.studyType,
+      usesCredits: snapshot.study.usesCredits,
+    },
     generatedAt: snapshot.generatedAt,
+    record: {
+      average: round2(snapshot.record.average),
+      passedCredits: snapshot.record.passedCredits,
+      totalCredits: snapshot.record.totalCredits,
+      completedCount: snapshot.record.completedCount,
+      passedCount: snapshot.record.passedCount,
+      totalCount: snapshot.record.totalCount,
+      byYear: snapshot.record.byYear.map((y) => ({
+        year: y.year,
+        label: y.label,
+        average: round2(y.average),
+        passedCredits: y.passedCredits,
+        totalCredits: y.totalCredits,
+        completedCount: y.completedCount,
+        passedCount: y.passedCount,
+        totalCount: y.totalCount,
+      })),
+    },
     count: filtered.length,
     subjects: filtered.map((s) => summarizeSubject(s)),
   };
-  if (includeArchived) {
+
+  if (includeArchived && (snapshot.archives ?? []).length > 0) {
     payload.archives = snapshot.archives.map((a) => ({
       id: a.id,
       name: a.name,
       institution: a.institution,
       studyType: a.studyType,
+      archivedAt: a.archivedAt,
       average: round2(a.average),
       passedCredits: a.passedCredits,
       totalCredits: a.totalCredits,
       subjectCount: a.subjectCount,
+      subjects: a.subjects.map((s) => ({ ...s, grade: round2(s.grade) })),
     }));
   }
   return jsonResult(payload);
@@ -205,12 +204,10 @@ function handleGetSubject(
   const subjects = snapshot.courses.flatMap((c) => c.subjects);
   const foldedQuery = fold(query);
 
-  // 1. Exact ID or exact folded name
   let match = subjects.find(
     (s) => s.id.toLowerCase() === query.toLowerCase() || fold(s.name) === foldedQuery,
   );
   if (!match) {
-    // 2. Substring match
     const partial = subjects.filter((s) => fold(s.name).includes(foldedQuery));
     if (partial.length === 1) {
       match = partial[0];
@@ -269,21 +266,30 @@ function handleUpcomingDates(
     ? fold(args.subject.trim())
     : undefined;
 
-  const startMs = now.getTime() - pastDays * 86_400_000;
-  const endMs = now.getTime() + days * 86_400_000;
+  const tz = resolveTimeZone(snapshot.timeZone);
+  const todayIso = localDayString(now, tz);
+  const todayEpochDay = isoDayToEpochDay(todayIso);
 
   const items = snapshot.dates
-    .filter((item) => {
+    .map((item) => {
       const ts = Date.parse(item.date);
-      if (Number.isNaN(ts) || ts < startMs || ts > endMs) return false;
-      if (pendingOnly && item.isGraded) return false;
-      if (subjectFilter && !fold(item.subjectName).includes(subjectFilter)) return false;
+      if (Number.isNaN(ts)) return null;
+      const itemDay = localDayString(new Date(ts), tz);
+      const diffDays = isoDayToEpochDay(itemDay) - todayEpochDay;
+      return { item, diffDays };
+    })
+    .filter((entry): entry is { item: DateItem; diffDays: number } => {
+      if (!entry) return false;
+      if (entry.diffDays < -pastDays || entry.diffDays > days) return false;
+      if (pendingOnly && entry.item.isGraded) return false;
+      if (subjectFilter && !fold(entry.item.subjectName).includes(subjectFilter)) return false;
       return true;
     })
-    .map((item) => formatDateItem(item, now));
+    .map(({ item, diffDays }) => formatDateItem(item, diffDays));
 
   return jsonResult({
-    now: now.toISOString(),
+    today: todayIso,
+    timeZone: tz,
     windowDays: { past: pastDays, ahead: days },
     count: items.length,
     dates: items,
@@ -295,11 +301,30 @@ function handleGetSchedule(
   snapshot: AISnapshot,
   now: Date,
 ): McpToolResult {
-  if (!snapshot.schedules.length) {
-    return jsonResult({
-      message: "No class schedules are configured in Grade.",
-      schedules: [],
-    });
+  const schedules = snapshot.schedules ?? [];
+  if (!schedules.length) {
+    return jsonResult({ message: "No class schedules are configured in Grade.", schedules: [] });
+  }
+
+  const tz = resolveTimeZone(snapshot.timeZone);
+  let targetIsoDay: string | undefined;
+  let dayFilter: number | undefined;
+
+  if (args.date !== undefined && args.date !== null && args.date !== "") {
+    if (typeof args.date !== "string" || !isValidIsoDay(args.date.trim())) {
+      return errorResult(`Invalid 'date' '${String(args.date)}'. Use 'YYYY-MM-DD'.`);
+    }
+    targetIsoDay = args.date.trim();
+    dayFilter = isoDayWeekday(targetIsoDay);
+  } else if (args.day !== undefined && args.day !== null && args.day !== "") {
+    const parsed = parseDayOrRelative(args.day, now, tz);
+    if (!parsed) {
+      return errorResult(
+        `Invalid 'day' value '${String(args.day)}'. Use a weekday name (lunes..domingo / monday..sunday), 'hoy'/'today', 'mañana'/'tomorrow', or 1..7.`,
+      );
+    }
+    dayFilter = parsed.weekday;
+    targetIsoDay = parsed.isoDay;
   }
 
   const query = typeof args.schedule === "string" ? args.schedule.trim() : "";
@@ -307,25 +332,97 @@ function handleGetSchedule(
   if (query) {
     const folded = fold(query);
     chosen =
-      snapshot.schedules.find(
-        (s) => s.id.toLowerCase() === query.toLowerCase() || fold(s.name) === folded,
-      ) ?? snapshot.schedules.find((s) => fold(s.name).includes(folded));
+      schedules.find((s) => s.id.toLowerCase() === query.toLowerCase() || fold(s.name) === folded) ??
+      schedules.find((s) => fold(s.name).includes(folded));
     if (!chosen) {
       return errorResult(
-        `Schedule '${query}' not found. Available: ${snapshot.schedules.map((s) => s.name).join(", ")}.`,
+        `Schedule '${query}' not found. Available: ${schedules.map((s) => s.name).join(", ")}.`,
       );
     }
-  } else {
+  } else if (targetIsoDay) {
     chosen =
-      snapshot.schedules.find((s) => s.id === snapshot.activeScheduleID) ??
-      snapshot.schedules[0];
+      schedules.find((s) => {
+        const start = isoDayOfSnapshotDate(s.startDate, tz);
+        const end = isoDayOfSnapshotDate(s.endDate, tz);
+        return start && end && targetIsoDay! >= start && targetIsoDay! <= end;
+      }) ??
+      schedules.find((s) => s.id === snapshot.activeScheduleID) ??
+      schedules[0];
+  } else {
+    chosen = schedules.find((s) => s.id === snapshot.activeScheduleID) ?? schedules[0];
   }
 
-  const dayFilter = parseWeekdayFilter(args.day, now);
-  if (args.day !== undefined && dayFilter === null) {
-    return errorResult(
-      `Invalid 'day' value '${String(args.day)}'. Use a weekday name (lunes..domingo / monday..sunday), 'hoy'/'today', 'mañana'/'tomorrow', or 1..7.`,
+  const schedStart = isoDayOfSnapshotDate(chosen.startDate, tz);
+  const schedEnd = isoDayOfSnapshotDate(chosen.endDate, tz);
+
+  // If a concrete calendar day was requested (`date`, or `day: "hoy"/"mañana"`), resolve
+  // schedule bounds, free days, class `from`/`until` bounds, and single-day overrides directly.
+  if (targetIsoDay && dayFilter) {
+    const inWindow = (!schedStart || targetIsoDay >= schedStart) && (!schedEnd || targetIsoDay <= schedEnd);
+    const freeDay = chosen.freeDays.find((f) => {
+      const fStart = isoDayOfSnapshotDate(f.start, tz);
+      const fEnd = isoDayOfSnapshotDate(f.end, tz) ?? fStart;
+      return fStart && fEnd && targetIsoDay! >= fStart && targetIsoDay! <= fEnd;
+    });
+
+    const dayOverrides = new Map(
+      chosen.overrides
+        .filter((o) => o.day === targetIsoDay)
+        .map((o) => [o.occurrenceID.split("/")[0].toLowerCase(), o]),
     );
+
+    const resolvedClasses = !inWindow || freeDay
+      ? []
+      : chosen.classes
+          .filter((c) => {
+            if (c.weekday !== dayFilter) return false;
+            const cFrom = c.from ? isoDayOfSnapshotDate(c.from, tz) : null;
+            const cUntil = c.until ? isoDayOfSnapshotDate(c.until, tz) : null;
+            if (cFrom && targetIsoDay! < cFrom) return false;
+            if (cUntil && targetIsoDay! > cUntil) return false;
+            return true;
+          })
+          .map((c) => {
+            const ov = dayOverrides.get(c.id.toLowerCase());
+            return {
+              title: c.title,
+              label: c.label || undefined,
+              weekday: c.weekday,
+              weekdayName: c.weekdayName,
+              time: c.timeText,
+              room: (ov?.room ?? c.room) || undefined,
+              ...(ov
+                ? {
+                    override: {
+                      cancelled: ov.isCancelled,
+                      ...(ov.start ? { start: ov.start } : {}),
+                      ...(ov.end ? { end: ov.end } : {}),
+                      ...(ov.room ? { room: ov.room } : {}),
+                      ...(ov.note ? { note: ov.note } : {}),
+                    },
+                  }
+                : {}),
+            };
+          });
+
+    return jsonResult({
+      date: targetIsoDay,
+      timeZone: tz,
+      schedule: {
+        id: chosen.id,
+        name: chosen.name,
+        startDate: schedStart ?? chosen.startDate,
+        endDate: schedEnd ?? chosen.endDate,
+        inWindow,
+        ...(freeDay ? { isFreeDay: true, freeDayName: freeDay.name || "Día sin clase" } : {}),
+        classes: resolvedClasses,
+      },
+      availableSchedules: schedules.map((s) => ({
+        id: s.id,
+        name: s.name,
+        isActive: s.id === snapshot.activeScheduleID,
+      })),
+    });
   }
 
   const classes = dayFilter
@@ -336,8 +433,8 @@ function handleGetSchedule(
     schedule: {
       id: chosen.id,
       name: chosen.name,
-      startDate: chosen.startDate,
-      endDate: chosen.endDate,
+      startDate: schedStart ?? chosen.startDate,
+      endDate: schedEnd ?? chosen.endDate,
       classes: classes.map((c) => ({
         title: c.title,
         label: c.label || undefined,
@@ -345,17 +442,21 @@ function handleGetSchedule(
         weekdayName: c.weekdayName,
         time: c.timeText,
         room: c.room || undefined,
-        from: c.from ?? undefined,
-        until: c.until ?? undefined,
+        from: c.from ? (isoDayOfSnapshotDate(c.from, tz) ?? c.from) : undefined,
+        until: c.until ? (isoDayOfSnapshotDate(c.until, tz) ?? c.until) : undefined,
       })),
-      freeDays: chosen.freeDays,
+      freeDays: chosen.freeDays.map((f) => ({
+        name: f.name,
+        start: isoDayOfSnapshotDate(f.start, tz) ?? f.start,
+        end: isoDayOfSnapshotDate(f.end, tz) ?? f.end,
+      })),
       overrides: chosen.overrides,
     },
-    availableSchedules: snapshot.schedules.map((s) => ({
+    availableSchedules: schedules.map((s) => ({
       id: s.id,
       name: s.name,
-      startDate: s.startDate,
-      endDate: s.endDate,
+      startDate: isoDayOfSnapshotDate(s.startDate, tz) ?? s.startDate,
+      endDate: isoDayOfSnapshotDate(s.endDate, tz) ?? s.endDate,
       isActive: s.id === snapshot.activeScheduleID,
     })),
   });
@@ -395,7 +496,7 @@ function handleGetRecord(
     },
     completedSubjects,
   };
-  if (includeArchived && snapshot.archives.length) {
+  if (includeArchived && (snapshot.archives ?? []).length) {
     payload.archives = snapshot.archives.map((a) => ({
       ...a,
       average: round2(a.average),
@@ -493,8 +594,7 @@ function compactNode(node: EvaluationNode): Record<string, unknown> {
   return out;
 }
 
-function formatDateItem(item: DateItem, now: Date): Record<string, unknown> {
-  const diffDays = Math.round((Date.parse(item.date) - now.getTime()) / 86_400_000);
+function formatDateItem(item: DateItem, diffDays: number): Record<string, unknown> {
   return {
     subject: item.subjectName,
     year: item.year,
@@ -508,17 +608,88 @@ function formatDateItem(item: DateItem, now: Date): Record<string, unknown> {
   };
 }
 
-function parseWeekdayFilter(raw: unknown, now: Date): number | null | undefined {
-  if (raw === undefined || raw === null || raw === "") return undefined;
-  if (typeof raw === "number") {
+function resolveTimeZone(raw?: string | null): string {
+  if (raw && typeof raw === "string") {
+    try {
+      Intl.DateTimeFormat("en-CA", { timeZone: raw });
+      return raw;
+    } catch {
+      // Invalid IANA timezone string: fall back to UTC.
+    }
+  }
+  return "UTC";
+}
+
+function localDayString(date: Date, timeZone: string): string {
+  const parts = new Intl.DateTimeFormat("en-CA", {
+    timeZone,
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+  }).formatToParts(date);
+  const y = parts.find((p) => p.type === "year")?.value ?? "1970";
+  const m = parts.find((p) => p.type === "month")?.value ?? "01";
+  const d = parts.find((p) => p.type === "day")?.value ?? "01";
+  return `${y}-${m}-${d}`;
+}
+
+function isoDayOfSnapshotDate(raw: string | null | undefined, timeZone: string): string | null {
+  if (!raw) return null;
+  const trimmed = raw.trim();
+  if (/^\d{4}-\d{2}-\d{2}$/.test(trimmed)) return trimmed;
+  const ts = Date.parse(trimmed);
+  if (Number.isNaN(ts)) return null;
+  return localDayString(new Date(ts), timeZone);
+}
+
+function isoDayToEpochDay(isoDay: string): number {
+  const [y, m, d] = isoDay.split("-").map(Number);
+  return Math.floor(Date.UTC(y, m - 1, d) / 86_400_000);
+}
+
+function epochDayToIsoDay(epochDay: number): string {
+  const d = new Date(epochDay * 86_400_000);
+  const y = d.getUTCFullYear();
+  const m = String(d.getUTCMonth() + 1).padStart(2, "0");
+  const day = String(d.getUTCDate()).padStart(2, "0");
+  return `${y}-${m}-${day}`;
+}
+
+function isoDayWeekday(isoDay: string): number {
+  const [y, m, d] = isoDay.split("-").map(Number);
+  return new Date(Date.UTC(y, m - 1, d)).getUTCDay() + 1; // 1=Sun..7=Sat
+}
+
+function isValidIsoDay(text: string): boolean {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(text)) return false;
+  const [y, m, d] = text.split("-").map(Number);
+  const check = new Date(Date.UTC(y, m - 1, d));
+  return check.getUTCFullYear() === y && check.getUTCMonth() === m - 1 && check.getUTCDate() === d;
+}
+
+function parseDayOrRelative(
+  raw: unknown,
+  now: Date,
+  timeZone: string,
+): { weekday: number; isoDay?: string } | null {
+  if (typeof raw === "number" && Number.isFinite(raw)) {
     const n = Math.trunc(raw);
-    return n >= 1 && n <= 7 ? n : null;
+    return n >= 1 && n <= 7 ? { weekday: n } : null;
   }
   if (typeof raw !== "string") return null;
-  const key = fold(raw.trim());
-  const jsToday = now.getUTCDay() + 1; // JS 0=Sun -> Calendar 1=Sun
-  if (key === "hoy" || key === "today") return jsToday;
-  if (key === "manana" || key === "tomorrow") return (jsToday % 7) + 1;
+  const trimmed = raw.trim();
+  if (isValidIsoDay(trimmed)) {
+    return { weekday: isoDayWeekday(trimmed), isoDay: trimmed };
+  }
+  const key = fold(trimmed);
+  const todayIso = localDayString(now, timeZone);
+  if (key === "hoy" || key === "today") {
+    return { weekday: isoDayWeekday(todayIso), isoDay: todayIso };
+  }
+  if (key === "manana" || key === "tomorrow") {
+    const nextIso = epochDayToIsoDay(isoDayToEpochDay(todayIso) + 1);
+    return { weekday: isoDayWeekday(nextIso), isoDay: nextIso };
+  }
   const map: Record<string, number> = {
     domingo: 1, sunday: 1, sun: 1, "1": 1,
     lunes: 2, monday: 2, mon: 2, "2": 2,
@@ -528,14 +699,8 @@ function parseWeekdayFilter(raw: unknown, now: Date): number | null | undefined 
     viernes: 6, friday: 6, fri: 6, "6": 6,
     sabado: 7, saturday: 7, sat: 7, "7": 7,
   };
-  return map[key] ?? null;
-}
-
-function fold(text: string): string {
-  return text
-    .normalize("NFD")
-    .replace(/[\u0300-\u036f]/g, "")
-    .toLowerCase();
+  const weekday = map[key];
+  return weekday ? { weekday } : null;
 }
 
 function clampInt(value: unknown, fallback: number, min: number, max: number): number {
@@ -554,7 +719,7 @@ function round4(value: number): number {
 
 function jsonResult(data: unknown): McpToolResult {
   return {
-    content: [{ type: "text", text: JSON.stringify(data, null, 2) }],
+    content: [{ type: "text", text: JSON.stringify(data) }],
   };
 }
 

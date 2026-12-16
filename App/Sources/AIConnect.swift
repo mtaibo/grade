@@ -20,11 +20,14 @@ final class AIConnection {
         let name: String
         /// "oauth" (an AI linked with a code) or "personal" (a token created here).
         let kind: String
+        /// "read" or "read write" (nil on older server responses).
+        let scope: String?
         let createdAt: Double
         let lastUsedAt: Double?
 
         var created: Date { Date(timeIntervalSince1970: createdAt / 1000) }
         var lastUsed: Date? { lastUsedAt.map { Date(timeIntervalSince1970: $0 / 1000) } }
+        var allowsWrite: Bool { scope?.split(separator: " ").contains("write") ?? true }
     }
 
     struct PairingCode: Equatable {
@@ -157,8 +160,8 @@ final class AIConnection {
         snapshot.allowsChanges = allowsChanges
         let data = try AISnapshot.encoder.encode(snapshot)
         // `generatedAt` changes every time: compare without it so an unchanged library isn't resent.
-        var still = library.aiSnapshot(now: .distantPast)
-        still.allowsChanges = allowsChanges
+        var still = snapshot
+        still.generatedAt = .distantPast
         let comparable = try AISnapshot.encoder.encode(still)
         if !force, comparable == lastPublishedData, let lastPublished,
            Date.now.timeIntervalSince(lastPublished) < 3600 { return }
@@ -206,13 +209,13 @@ final class AIConnection {
         }
     }
 
-    func createToken(name: String) async -> NewToken? {
+    func createToken(name: String, canWrite: Bool = true) async -> NewToken? {
         var result: NewToken?
         await run {
-            struct Body: Encodable { let name: String }
+            struct Body: Encodable { let name: String; let canWrite: Bool }
             struct Created: Decodable { let id: String; let name: String; let token: String }
             let created: Created = try await self.request(
-                "POST", "/api/tokens", body: try JSONEncoder().encode(Body(name: name))
+                "POST", "/api/tokens", body: try JSONEncoder().encode(Body(name: name, canWrite: canWrite))
             )
             result = NewToken(id: created.id, name: created.name, token: created.token)
         }

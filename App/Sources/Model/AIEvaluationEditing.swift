@@ -112,8 +112,15 @@ enum AIEvaluationEditing {
 
         let oldRoot = session == .extraordinary ? (record.extraordinaryRoot ?? record.subject.root) : record.subject.root
         let preserved = collectPreservedGrades(in: oldRoot)
+        let oldBonusNames = collectBonusNamesByID(in: oldRoot)
+        var bonusRenames: [(old: String, new: String)] = []
 
-        let newRoot = try constructNode(spec, preservedGrades: preserved)
+        let newRoot = try constructNode(
+            spec,
+            preservedGrades: preserved,
+            oldBonusNames: oldBonusNames,
+            bonusRenames: &bonusRenames
+        )
         try validateWeights(in: newRoot, pathName: newRoot.title)
 
         switch session {
@@ -121,6 +128,15 @@ enum AIEvaluationEditing {
             record.subject.root = newRoot
         case .extraordinary:
             record.extraordinaryRoot = newRoot
+        }
+
+        for rename in bonusRenames where rename.old != rename.new {
+            if session == .ordinary, let entry = record.entries.removeValue(forKey: rename.old) {
+                record.entries[rename.new] = entry
+            }
+            if let entry = record.extraordinaryEntries.removeValue(forKey: rename.old) {
+                record.extraordinaryEntries[rename.new] = entry
+            }
         }
 
         record.reassignGrades(
@@ -299,12 +315,55 @@ enum AIEvaluationEditing {
         return map
     }
 
+    private static func collectBonusNamesByID(in root: Node) -> [String: String] {
+        var map: [String: String] = [:]
+        func walk(_ node: Node, nodeID: String) {
+            switch node {
+            case .bonus(let bonus):
+                map[nodeID.lowercased()] = bonus.name
+            case .group(let group):
+                for child in group.children {
+                    walk(child.node, nodeID: child.id.uuidString)
+                }
+            case .formula(let formula):
+                for (name, child) in formula.variables {
+                    walk(child, nodeID: Library.formulaChildNodeID(child, parentID: nodeID, variable: name))
+                }
+            case .alternatives(let alternatives):
+                for (index, branch) in alternatives.branches.enumerated() {
+                    walk(branch.node, nodeID: Library.branchNodeID(parentID: nodeID, index: index))
+                }
+            case .grade, .requirement:
+                break
+            }
+        }
+        walk(root, nodeID: Library.rootNodeID(for: root))
+        return map
+    }
+
     // MARK: - Constructing Engine.Node from spec
 
     private static func constructNode(
         _ spec: AIEvaluationNodeSpec,
         preservedGrades: [String: PreservedGradeInfo],
         siblingLookup: ((String) -> UUID?)? = nil
+    ) throws -> Node {
+        var ignored: [(old: String, new: String)] = []
+        return try constructNode(
+            spec,
+            preservedGrades: preservedGrades,
+            siblingLookup: siblingLookup,
+            oldBonusNames: [:],
+            bonusRenames: &ignored
+        )
+    }
+
+    private static func constructNode(
+        _ spec: AIEvaluationNodeSpec,
+        preservedGrades: [String: PreservedGradeInfo],
+        siblingLookup: ((String) -> UUID?)? = nil,
+        oldBonusNames: [String: String],
+        bonusRenames: inout [(old: String, new: String)]
     ) throws -> Node {
         let trimmedName = spec.name.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmedName.isEmpty else {
@@ -361,10 +420,17 @@ enum AIEvaluationEditing {
             // Build children, resolving sibling references for minimums and absorbedBy.
             var children: [WeightedChild] = []
             for (index, childSpec) in rawChildren.enumerated() {
+                let currentChildID = childIDs[index]
+                let childSiblingLookup: (String) -> UUID? = { ref in
+                    guard let found = lookupSibling(ref), found != currentChildID else { return nil }
+                    return found
+                }
                 let childNode = try constructNode(
                     childSpec,
                     preservedGrades: preservedGrades,
-                    siblingLookup: lookupSibling
+                    siblingLookup: childSiblingLookup,
+                    oldBonusNames: oldBonusNames,
+                    bonusRenames: &bonusRenames
                 )
                 let weight: Double
                 if combination == .undecided {
@@ -405,7 +471,12 @@ enum AIEvaluationEditing {
                 guard variables[varName] == nil else {
                     throw AIEvaluationError(message: "Duplicate variable '\(varName)' in formula '\(trimmedName)'.")
                 }
-                variables[varName] = try constructNode(childSpec, preservedGrades: preservedGrades)
+                variables[varName] = try constructNode(
+                    childSpec,
+                    preservedGrades: preservedGrades,
+                    oldBonusNames: oldBonusNames,
+                    bonusRenames: &bonusRenames
+                )
             }
             let parsed: Engine.Expression
             do {
@@ -423,8 +494,16 @@ enum AIEvaluationEditing {
                 throw AIEvaluationError(message: "Alternatives '\(trimmedName)' needs at least 2 branches.")
             }
             let branches = try rawBranches.map { branchSpec -> Alternatives.Branch in
-                let branchNode = try constructNode(branchSpec, preservedGrades: preservedGrades)
+                let branchNode = try constructNode(
+                    branchSpec,
+                    preservedGrades: preservedGrades,
+                    oldBonusNames: oldBonusNames,
+                    bonusRenames: &bonusRenames
+                )
                 return Alternatives.Branch(condition: branchSpec.description, node: branchNode)
+            }
+            if let sel = spec.selectedBranch, !(0..<branches.count).contains(sel) {
+                throw AIEvaluationError(message: "Alternatives '\(trimmedName)': selected_branch out of range.")
             }
             let minimum = try spec.minimum.map { try parseMinimum($0, siblingLookup: siblingLookup) }
             return .alternatives(Alternatives(
@@ -443,6 +522,9 @@ enum AIEvaluationEditing {
             }
             guard parentCap.isFinite && parentCap >= 0 else {
                 throw AIEvaluationError(message: "Bonus '\(trimmedName)' needs parent_cap >= 0.")
+            }
+            if let rawID = spec.id, let oldName = oldBonusNames[rawID.lowercased()], oldName != trimmedName {
+                bonusRenames.append((old: oldName, new: trimmedName))
             }
             return .bonus(Bonus(name: trimmedName, scaleMax: scaleMax, parentCap: parentCap))
 
@@ -476,7 +558,12 @@ enum AIEvaluationEditing {
             for index in group.children.indices {
                 let childID = group.children[index].id.uuidString
                 if matchesTarget(node: group.children[index].node, nodeID: childID, targetID: targetID, targetName: targetName) {
-                    try applyUpdates(to: &group.children[index].node, spec: spec, siblingLookup: lookup, bonusRename: &bonusRename)
+                    let currentID = group.children[index].id
+                    let otherSiblings: (String) -> UUID? = { ref in
+                        guard let found = lookup(ref), found != currentID else { return nil }
+                        return found
+                    }
+                    try applyUpdates(to: &group.children[index].node, spec: spec, siblingLookup: otherSiblings, bonusRename: &bonusRename)
                     if let newWeight = spec.weight {
                         guard newWeight.isFinite && newWeight >= 0 else {
                             throw AIEvaluationError(message: "Weight must be >= 0.")
@@ -639,17 +726,8 @@ enum AIEvaluationEditing {
         case .group(var group):
             if matchesTarget(node: node, nodeID: nodeID, targetID: parentID, targetName: parentName) {
                 let lookupBefore = groupSiblingLookup(group)
-                var childNode = try constructNode(spec.item, preservedGrades: [:])
+                let childNode = try constructNode(spec.item, preservedGrades: [:], siblingLookup: lookupBefore)
                 let childID = spec.item.id.flatMap(UUID.init(uuidString:)) ?? UUID()
-                let lookupAll: (String) -> UUID? = { ref in
-                    if ref.lowercased() == childID.uuidString.lowercased() || fold(ref) == fold(spec.item.name) {
-                        return childID
-                    }
-                    return lookupBefore(ref)
-                }
-                if let minSpec = spec.item.minimum {
-                    childNode.minimum = try parseMinimum(minSpec, siblingLookup: lookupAll)
-                }
                 var absorbedBy: UUID?
                 if let ref = spec.item.absorbedBy, !ref.isEmpty {
                     guard let target = lookupBefore(ref) else {

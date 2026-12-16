@@ -28,7 +28,7 @@ struct AIConnectView: View {
                 }
                 .disabled(connection.isWorking)
             } footer: {
-                Text("Guarda en el servidor de Grade una copia de solo lectura de tus asignaturas, notas, fechas y expediente, para que una IA que tú vincules (Claude, ChatGPT…) pueda consultarlos. Se actualiza sola cuando cambias algo. Al desactivarlo se borra la copia y se desconectan todas las IAs.")
+                Text("Guarda en el servidor de Grade una copia sincronizada de tus asignaturas, notas, fechas y expediente, para que una IA que tú vincules (Claude, ChatGPT…) pueda consultarlos o proponer cambios si lo permites. Se actualiza sola cuando cambias algo. Al desactivarlo se borra la copia y se desconectan todas las IAs.")
             }
 
             if connection.isEnabled {
@@ -107,10 +107,11 @@ struct AIConnectView: View {
                         VStack(alignment: .leading, spacing: 2) {
                             Text(token.name)
                             Group {
+                                let role = token.allowsWrite ? "lectura y escritura" : "solo lectura"
                                 if let used = token.lastUsed {
-                                    Text("\(token.kind == "personal" ? "Token" : "Vinculada") · usada \(used, format: .relative(presentation: .named))")
+                                    Text("\(token.kind == "personal" ? "Token" : "Vinculada") · \(role) · usada \(used, format: .relative(presentation: .named))")
                                 } else {
-                                    Text("\(token.kind == "personal" ? "Token" : "Vinculada") · sin usar todavía")
+                                    Text("\(token.kind == "personal" ? "Token" : "Vinculada") · \(role) · sin usar todavía")
                                 }
                             }
                             .font(.caption)
@@ -146,7 +147,7 @@ struct AIConnectView: View {
                     Text("Avanzado")
                 } footer: {
                     Text(newToken == nil
-                         ? "Para herramientas que no saben iniciar sesión: usan este token como «Authorization: Bearer». Solo da acceso de lectura."
+                         ? "Para herramientas que no saben iniciar sesión: usan este token como «Authorization: Bearer». Respeta el ajuste de «Permitir cambios»."
                          : "Cópialo ahora: no se vuelve a mostrar.")
                 }
 
@@ -220,6 +221,8 @@ struct AIConnectView: View {
     }
 
     private static func formatted(_ code: String) -> String {
-        code.count == 6 ? "\(code.prefix(3)) \(code.suffix(3))" : code
+        if code.count == 8 { return "\(code.prefix(4)) \(code.suffix(4))" }
+        if code.count == 6 { return "\(code.prefix(3)) \(code.suffix(3))" }
+        return code
     }
 }

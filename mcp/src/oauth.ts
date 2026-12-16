@@ -1,7 +1,11 @@
 import {
+  checkRateLimit,
+  clientIp,
   normalizePairingCode,
+  PAIRING_CODE_PATTERN,
   randomToken,
   randomUUID,
+  readTextLimited,
   sha256Base64Url,
   sha256Hex,
   timingSafeEqual,
@@ -10,13 +14,37 @@ import { jsonResponse } from "./channels.ts";
 import type { D1Database } from "./types.ts";
 
 const AUTH_CODE_TTL_MS = 2 * 60 * 1000; // 2 minutes
+const MAX_OAUTH_BODY_BYTES = 8 * 1024; // 8 KiB
+const MAX_REDIRECT_URIS = 10;
+const MAX_REDIRECT_URI_LENGTH = 512;
+
+const DCR_LIMIT = 20;
+const DCR_WINDOW_MS = 60 * 60 * 1000; // 1 hour
+const AUTHORIZE_LIMIT = 10;
+const AUTHORIZE_WINDOW_MS = 15 * 60 * 1000; // 15 minutes
+const TOKEN_LIMIT = 30;
+const TOKEN_WINDOW_MS = 15 * 60 * 1000; // 15 minutes
+
+const BLOCKED_CUSTOM_SCHEMES = new Set([
+  "http:",
+  "https:",
+  "javascript:",
+  "data:",
+  "vbscript:",
+  "file:",
+  "blob:",
+  "about:",
+  "ftp:",
+  "ws:",
+  "wss:",
+]);
 
 export function handleProtectedResourceMetadata(origin: string): Response {
   return jsonResponse({
     resource: `${origin}/mcp`,
     authorization_servers: [origin],
     bearer_methods_supported: ["header"],
-    scopes_supported: ["read"],
+    scopes_supported: ["read", "write"],
   });
 }
 
@@ -30,7 +58,7 @@ export function handleAuthorizationServerMetadata(origin: string): Response {
     grant_types_supported: ["authorization_code"],
     code_challenge_methods_supported: ["S256"],
     token_endpoint_auth_methods_supported: ["none"],
-    scopes_supported: ["read"],
+    scopes_supported: ["read", "write"],
   });
 }
 
@@ -39,22 +67,50 @@ export async function handleRegisterClient(
   db: D1Database,
   nowMs = Date.now(),
 ): Promise<Response> {
+  const rl = await checkRateLimit(db, `dcr:${clientIp(request)}`, DCR_LIMIT, DCR_WINDOW_MS, nowMs);
+  if (!rl.allowed) {
+    return jsonResponse(
+      { error: "rate_limited", error_description: "Too many client registrations. Try again later." },
+      429,
+      { "Retry-After": String(rl.retryAfterSeconds) },
+    );
+  }
+
+  const read = await readTextLimited(request, MAX_OAUTH_BODY_BYTES);
+  if ("tooLarge" in read) {
+    return jsonResponse({ error: "invalid_client_metadata", error_description: "Payload too large" }, 413);
+  }
+
   let body: Record<string, unknown>;
   try {
-    body = (await request.json()) as Record<string, unknown>;
+    const parsed = JSON.parse(read.text);
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      return jsonResponse({ error: "invalid_client_metadata" }, 400);
+    }
+    body = parsed as Record<string, unknown>;
   } catch {
     return jsonResponse({ error: "invalid_client_metadata" }, 400);
   }
 
   const rawUris = body.redirect_uris;
-  if (!Array.isArray(rawUris) || rawUris.length === 0) {
-    return jsonResponse({ error: "invalid_redirect_uri", error_description: "redirect_uris is required" }, 400);
+  if (!Array.isArray(rawUris) || rawUris.length === 0 || rawUris.length > MAX_REDIRECT_URIS) {
+    return jsonResponse(
+      { error: "invalid_redirect_uri", error_description: `redirect_uris must have 1..${MAX_REDIRECT_URIS} entries` },
+      400,
+    );
   }
 
   const redirectUris: string[] = [];
   for (const item of rawUris) {
-    if (typeof item !== "string" || !isAllowedRedirectUri(item)) {
-      return jsonResponse({ error: "invalid_redirect_uri", error_description: `Invalid redirect_uri: ${String(item)}` }, 400);
+    if (
+      typeof item !== "string" ||
+      item.length > MAX_REDIRECT_URI_LENGTH ||
+      !isAllowedRedirectUri(item)
+    ) {
+      return jsonResponse(
+        { error: "invalid_redirect_uri", error_description: "Invalid redirect_uri" },
+        400,
+      );
     }
     redirectUris.push(item);
   }
@@ -89,6 +145,7 @@ interface AuthorizeParams {
   redirectUri: string;
   codeChallenge: string;
   state: string;
+  allowWrite?: boolean;
 }
 
 export async function handleAuthorizeGet(
@@ -111,7 +168,11 @@ export async function handleAuthorizeGet(
     return htmlResponse(renderErrorPage(validation.error), 400);
   }
   const nonce = randomToken("", 16);
-  return htmlResponse(renderAuthorizePage(validation.clientName, validation.params, undefined, nonce), 200, nonce);
+  return htmlResponse(
+    renderAuthorizePage(validation.clientName, validation.params, undefined, nonce),
+    200,
+    nonce,
+  );
 }
 
 export async function handleAuthorizePost(
@@ -119,12 +180,43 @@ export async function handleAuthorizePost(
   db: D1Database,
   nowMs = Date.now(),
 ): Promise<Response> {
-  const form = await request.formData();
+  // Reject cross-origin form submissions when Origin is sent by browsers.
+  const requestOrigin = request.headers.get("Origin");
+  const expectedOrigin = new URL(request.url).origin;
+  if (requestOrigin && requestOrigin !== expectedOrigin) {
+    return htmlResponse(renderErrorPage("Solicitud no permitida desde otro origen."), 403);
+  }
+
+  const rl = await checkRateLimit(
+    db,
+    `auth:${clientIp(request)}`,
+    AUTHORIZE_LIMIT,
+    AUTHORIZE_WINDOW_MS,
+    nowMs,
+  );
+  if (!rl.allowed) {
+    return htmlResponse(
+      renderErrorPage("Demasiados intentos. Espera unos minutos antes de volver a intentarlo."),
+      429,
+      undefined,
+      { "Retry-After": String(rl.retryAfterSeconds) },
+    );
+  }
+
+  let form: FormData;
+  try {
+    form = await request.formData();
+  } catch {
+    return htmlResponse(renderErrorPage("Formulario de autorización no válido."), 400);
+  }
+
+  const allowWrite = form.get("allow_write") === "1";
   const params: AuthorizeParams = {
     clientId: String(form.get("client_id") ?? ""),
     redirectUri: String(form.get("redirect_uri") ?? ""),
     codeChallenge: String(form.get("code_challenge") ?? ""),
     state: String(form.get("state") ?? ""),
+    allowWrite,
   };
 
   const validation = await validateAuthorizeRequest(params, "code", "S256", db);
@@ -133,13 +225,13 @@ export async function handleAuthorizePost(
   }
 
   const rawCode = normalizePairingCode(String(form.get("pairing_code") ?? ""));
-  if (!/^\d{6}$/.test(rawCode)) {
+  if (!PAIRING_CODE_PATTERN.test(rawCode)) {
     const nonce = randomToken("", 16);
     return htmlResponse(
       renderAuthorizePage(
         validation.clientName,
         params,
-        "Introduce el código de 6 dígitos que aparece en Grade.",
+        "Introduce el código de 8 caracteres que aparece en Grade.",
         nonce,
       ),
       400,
@@ -186,11 +278,12 @@ export async function handleAuthorizePost(
     );
   }
 
+  const scope = allowWrite ? "read write" : "read";
   const authCode = randomToken("grc_", 32);
   const authCodeHash = await sha256Hex(authCode);
   await db
     .prepare(
-      "INSERT INTO oauth_codes (code_hash, channel_id, client_id, client_name, redirect_uri, code_challenge, expires_at, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+      "INSERT INTO oauth_codes (code_hash, channel_id, client_id, client_name, redirect_uri, code_challenge, scope, expires_at, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
     )
     .bind(
       authCodeHash,
@@ -199,6 +292,7 @@ export async function handleAuthorizePost(
       validation.clientName,
       params.redirectUri,
       params.codeChallenge,
+      scope,
       nowMs + AUTH_CODE_TTL_MS,
       nowMs,
     )
@@ -213,6 +307,7 @@ export async function handleAuthorizePost(
     headers: {
       Location: redirect.toString(),
       "Cache-Control": "no-store",
+      "Referrer-Policy": "no-referrer",
     },
   });
 }
@@ -222,7 +317,19 @@ export async function handleToken(
   db: D1Database,
   nowMs = Date.now(),
 ): Promise<Response> {
+  const rl = await checkRateLimit(db, `tok:${clientIp(request)}`, TOKEN_LIMIT, TOKEN_WINDOW_MS, nowMs);
+  if (!rl.allowed) {
+    return jsonResponse(
+      { error: "rate_limited", error_description: "Too many token requests. Try again later." },
+      429,
+      { "Retry-After": String(rl.retryAfterSeconds) },
+    );
+  }
+
   const params = await parseTokenBody(request);
+  if (params === "too_large") {
+    return jsonResponse({ error: "invalid_request", error_description: "Payload too large" }, 413);
+  }
   if (!params) {
     return jsonResponse({ error: "invalid_request" }, 400);
   }
@@ -253,10 +360,13 @@ export async function handleToken(
     return jsonResponse({ error: "invalid_request", error_description: "Missing required parameters" }, 400);
   }
 
+  // Opportunistically clean expired authorization codes.
+  await db.prepare("DELETE FROM oauth_codes WHERE expires_at <= ?").bind(nowMs).run();
+
   const codeHash = await sha256Hex(code);
   const row = await db
     .prepare(
-      "SELECT channel_id, client_id, client_name, redirect_uri, code_challenge, expires_at FROM oauth_codes WHERE code_hash = ?",
+      "SELECT channel_id, client_id, client_name, redirect_uri, code_challenge, scope, expires_at FROM oauth_codes WHERE code_hash = ?",
     )
     .bind(codeHash)
     .first<{
@@ -265,6 +375,7 @@ export async function handleToken(
       client_name: string;
       redirect_uri: string;
       code_challenge: string;
+      scope: string | null;
       expires_at: number;
     }>();
 
@@ -290,21 +401,22 @@ export async function handleToken(
     return jsonResponse({ error: "invalid_grant", error_description: "PKCE verification failed" }, 400);
   }
 
+  const scope = row.scope || "read";
   const tokenId = randomUUID();
   const accessToken = randomToken("grt_", 32);
   const tokenHash = await sha256Hex(accessToken);
 
   await db
     .prepare(
-      "INSERT INTO oauth_tokens (id, token_hash, channel_id, client_id, name, kind, created_at, last_used_at) VALUES (?, ?, ?, ?, ?, 'oauth', ?, NULL)",
+      "INSERT INTO oauth_tokens (id, token_hash, channel_id, client_id, name, kind, scope, created_at, last_used_at) VALUES (?, ?, ?, ?, ?, 'oauth', ?, ?, NULL)",
     )
-    .bind(tokenId, tokenHash, row.channel_id, row.client_id, row.client_name, nowMs)
+    .bind(tokenId, tokenHash, row.channel_id, row.client_id, row.client_name, scope, nowMs)
     .run();
 
   return jsonResponse({
     access_token: accessToken,
     token_type: "Bearer",
-    scope: "read",
+    scope,
   });
 }
 
@@ -340,11 +452,15 @@ async function validateAuthorizeRequest(
   return { clientName: client.client_name, params };
 }
 
-async function parseTokenBody(request: Request): Promise<Record<string, string> | null> {
+async function parseTokenBody(request: Request): Promise<Record<string, string> | "too_large" | null> {
+  const read = await readTextLimited(request, MAX_OAUTH_BODY_BYTES);
+  if ("tooLarge" in read) return "too_large";
+
   const contentType = (request.headers.get("Content-Type") ?? "").toLowerCase();
   if (contentType.includes("application/json")) {
     try {
-      const obj = (await request.json()) as Record<string, unknown>;
+      const obj = JSON.parse(read.text) as Record<string, unknown>;
+      if (!obj || typeof obj !== "object" || Array.isArray(obj)) return null;
       const out: Record<string, string> = {};
       for (const [k, v] of Object.entries(obj)) {
         if (typeof v === "string") out[k] = v;
@@ -354,35 +470,48 @@ async function parseTokenBody(request: Request): Promise<Record<string, string> 
       return null;
     }
   }
-  const text = await request.text();
-  const sp = new URLSearchParams(text);
+  const sp = new URLSearchParams(read.text);
   const out: Record<string, string> = {};
   for (const [k, v] of sp.entries()) out[k] = v;
   return out;
 }
 
-function isAllowedRedirectUri(uri: string): boolean {
+export function isAllowedRedirectUri(uri: string): boolean {
   let parsed: URL;
   try {
     parsed = new URL(uri);
   } catch {
     return false;
   }
-  if (parsed.protocol === "https:") return true;
-  if (
-    parsed.protocol === "http:" &&
-    (parsed.hostname === "localhost" || parsed.hostname === "127.0.0.1" || parsed.hostname === "[::1]")
-  ) {
-    return true;
+  // OAuth 2.1 forbids fragments and embedded credentials in redirect URIs.
+  if (parsed.hash || parsed.username || parsed.password) return false;
+
+  if (parsed.protocol === "https:") {
+    return parsed.hostname.length > 0;
+  }
+  if (parsed.protocol === "http:") {
+    return (
+      parsed.hostname === "localhost" ||
+      parsed.hostname === "127.0.0.1" ||
+      parsed.hostname === "[::1]"
+    );
   }
   // Native/desktop clients sometimes register custom schemes (e.g. cursor://, claude://).
-  if (/^[a-z][a-z0-9+.-]*:$/.test(parsed.protocol) && parsed.protocol !== "javascript:" && parsed.protocol !== "data:") {
+  if (
+    /^[a-z][a-z0-9+.-]*:$/.test(parsed.protocol) &&
+    !BLOCKED_CUSTOM_SCHEMES.has(parsed.protocol)
+  ) {
     return true;
   }
   return false;
 }
 
-function htmlResponse(html: string, status = 200, scriptNonce?: string): Response {
+function htmlResponse(
+  html: string,
+  status = 200,
+  scriptNonce?: string,
+  extraHeaders?: Record<string, string>,
+): Response {
   // Deliberately omit `form-action`: in CSP3 (Chrome/Safari), `form-action` also applies
   // to 302 redirects after a form POST, which silently blocks OAuth callback redirects to
   // external origins or custom URL schemes after the one-time pairing code is consumed.
@@ -396,7 +525,9 @@ function htmlResponse(html: string, status = 200, scriptNonce?: string): Respons
       "Cache-Control": "no-store",
       "Referrer-Policy": "no-referrer",
       "X-Frame-Options": "DENY",
+      "X-Content-Type-Options": "nosniff",
       "Content-Security-Policy": cspParts.join("; "),
+      ...extraHeaders,
     },
   });
 }
@@ -453,7 +584,7 @@ const SHARED_STYLES = `
       background: var(--bg); color: var(--text);
     }
     .card {
-      width: 100%; max-width: 400px; padding: 28px; border-radius: 20px;
+      width: 100%; max-width: 420px; padding: 28px; border-radius: 20px;
       background: var(--surface); border: 1px solid var(--border);
       box-shadow: var(--shadow); color: var(--text);
     }
@@ -465,13 +596,20 @@ const SHARED_STYLES = `
     .muted { color: var(--muted); font-size: 14px; }
     label { display: block; font-size: 13px; font-weight: 600; margin-bottom: 8px; color: var(--text); }
     input[type="text"] {
-      width: 100%; padding: 14px 16px; font-size: 24px; letter-spacing: 0.2em;
-      text-align: center; font-variant-numeric: tabular-nums;
+      width: 100%; padding: 14px 16px; font-size: 22px; letter-spacing: 0.16em;
+      text-align: center; text-transform: uppercase; font-variant-numeric: tabular-nums;
       border-radius: 12px; border: 1px solid var(--input-border);
       background: var(--input-bg); color: var(--text); outline: none;
     }
     input[type="text"]::placeholder { color: var(--placeholder); }
     input[type="text"]:focus { border-color: var(--accent); box-shadow: 0 0 0 3px var(--focus-ring); }
+    .perm {
+      display: flex; align-items: flex-start; gap: 10px; margin-top: 14px; padding: 12px;
+      border-radius: 12px; border: 1px solid var(--border); cursor: pointer; font-weight: 400;
+    }
+    .perm input[type="checkbox"] { margin: 3px 0 0; width: 16px; height: 16px; accent-color: var(--accent); flex: 0 0 auto; }
+    .perm span { font-size: 13px; line-height: 1.4; color: var(--text); }
+    .perm small { display: block; color: var(--muted); font-size: 12px; margin-top: 2px; }
     button {
       width: 100%; margin-top: 16px; padding: 13px 16px; border: 0; border-radius: 12px;
       background: var(--accent); color: #fff; font-size: 16px; font-weight: 600; cursor: pointer;
@@ -495,6 +633,7 @@ function renderAuthorizePage(
     ? `<p class="error" role="alert">${escapeHtml(error)}</p>`
     : "";
   const nonceAttr = scriptNonce ? ` nonce="${escapeHtml(scriptNonce)}"` : "";
+  const checkedAttr = params.allowWrite ? " checked" : "";
   return `<!doctype html>
 <html lang="es">
 <head>
@@ -512,8 +651,8 @@ function renderAuthorizePage(
       <img src="/icon.png" alt="Grade" width="36" height="36" />
       <h1>Conectar con Grade</h1>
     </div>
-    <p><strong>${safeClient}</strong> pide acceso de <strong>solo lectura</strong> a tus asignaturas, notas, fechas y horario.</p>
-    <p class="muted">Abre Grade → Cuenta → Conectar con IA → Vincular IA e introduce el código de 6 dígitos.</p>
+    <p><strong>${safeClient}</strong> pide acceso para leer tus asignaturas, notas, fechas y horario.</p>
+    <p class="muted">Abre Grade → Cuenta → Conectar con IA → Obtener código de vinculación e introdúcelo aquí.</p>
     ${errorBanner}
     <form method="POST" action="/oauth/authorize">
       <input type="hidden" name="client_id" value="${escapeHtml(params.clientId)}" />
@@ -521,8 +660,15 @@ function renderAuthorizePage(
       <input type="hidden" name="code_challenge" value="${escapeHtml(params.codeChallenge)}" />
       <input type="hidden" name="state" value="${escapeHtml(params.state)}" />
       <label for="pairing_code">Código de vinculación</label>
-      <input id="pairing_code" name="pairing_code" type="text" inputmode="numeric" autocomplete="one-time-code" placeholder="000-000" maxlength="9" autofocus required />
-      <button type="submit">Autorizar solo lectura</button>
+      <input id="pairing_code" name="pairing_code" type="text" autocomplete="one-time-code" autocapitalize="characters" spellcheck="false" placeholder="ABCD-EFGH" maxlength="11" autofocus required />
+      <label class="perm">
+        <input type="checkbox" name="allow_write" value="1"${checkedAttr} />
+        <span>
+          Permitir también proponer cambios
+          <small>Notas, fechas, evaluación y horario. Siempre revisables y reversibles en Grade (requiere «Permitir cambios» activo).</small>
+        </span>
+      </label>
+      <button type="submit">Autorizar</button>
     </form>
   </main>
   <script${nonceAttr}>

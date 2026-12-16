@@ -27,6 +27,8 @@ export interface AISnapshot {
   archives: ArchiveSummary[];
   /** The user lets AIs change Grade (absent: yes). */
   allowsChanges?: boolean;
+  /** IANA time zone identifier of the device that generated this snapshot (e.g. "Europe/Madrid"). */
+  timeZone?: string | null;
 }
 
 export interface StudyInfo {

@@ -1,10 +1,14 @@
+import { fold } from "./crypto.ts";
 import type { EvaluationNode, SubjectItem } from "./types.ts";
 
 // Validation, normalization, and dry-run preview for editing a subject's evaluation tree
-// (update_item, add_item, remove_item, set_evaluation, and add_subject with full tree).
-// Mirrors App/Sources/Model/AIEvaluationEditing.swift.
+// (edit_evaluation / update_item, add_item, remove_item, set_evaluation, and add_subject).
+// Mirrors App/Sources/Model/AIEvaluationEditing.swift and Sources/Engine/FormulaText.swift.
 
 export const WEIGHT_TOLERANCE = 0.005; // 0.5%: accepts rounding like 3 × 0.3333 = 0.9999
+const MAX_TREE_DEPTH = 12;
+const MAX_TREE_NODES = 200;
+const MAX_NAME_LENGTH = 160;
 
 export interface MinimumSpec {
   threshold: number;
@@ -81,105 +85,42 @@ export interface CheckedEvaluationOp {
   preview: EvaluationPreview;
 }
 
-// MARK: - JSON Schemas for MCP tool definitions
+// MARK: - Concise JSON Schemas for MCP tool definitions
 
 export const MINIMUM_SCHEMA = {
-  oneOf: [
-    { type: "null" },
-    {
-      type: "object",
-      properties: {
-        threshold: { type: "number", description: "Minimum grade required (e.g. 4, 4.5, 5)." },
-        consequence: {
-          type: "string",
-          enum: [
-            "fails",
-            "cap_at",
-            "does_not_average",
-            "voids",
-            "sends_to_extraordinary",
-            "weight_goes_to",
-            "everything_goes_to",
-          ],
-          description: "What happens if below threshold (default: 'fails').",
-        },
-        cap: { type: "number", description: "Required when consequence is 'cap_at' (e.g. 4.5)." },
-        target: { type: "string", description: "Sibling id or name, required for 'weight_goes_to' or 'everything_goes_to'." },
-      },
-      required: ["threshold"],
-      additionalProperties: false,
-    },
-    { type: "string", description: "Optional: human-readable minimum string from get_subject." },
-  ],
-  description: "Minimum grade rule, or null to clear.",
+  type: ["object", "string", "null"],
+  description:
+    "Minimum rule {threshold, consequence?: 'fails'|'cap_at'|'does_not_average'|'voids'|'sends_to_extraordinary'|'weight_goes_to'|'everything_goes_to', cap?, target?} or null to clear.",
 };
 
 export const RECOVERY_SCHEMA = {
-  oneOf: [
-    { type: "null" },
-    {
-      type: "string",
-      description:
-        "Recovery rule in extraordinary sitting: 'recoverable_in_extraordinary', 'not_recoverable', 'partially_recoverable_in_final', 'saved_for_extraordinary', 'saved_for_next_year', or 'saved_if_at_least:<N>'.",
-    },
-    {
-      type: "object",
-      properties: {
-        rule: {
-          type: "string",
-          enum: [
-            "recoverable_in_extraordinary",
-            "not_recoverable",
-            "partially_recoverable_in_final",
-            "saved_for_extraordinary",
-            "saved_for_next_year",
-            "saved_if_at_least",
-          ],
-        },
-        threshold: { type: "number", description: "Required when rule is 'saved_if_at_least'." },
-      },
-      required: ["rule"],
-      additionalProperties: false,
-    },
-  ],
-  description: "Extraordinary recovery rule, or null to clear.",
+  type: ["string", "object", "null"],
+  description:
+    "Recovery rule ('recoverable_in_extraordinary'|'not_recoverable'|'partially_recoverable_in_final'|'saved_for_extraordinary'|'saved_for_next_year'|'saved_if_at_least:<N>' or {rule, threshold?}) or null to clear.",
 };
 
 export const EVALUATION_NODE_SCHEMA = {
   type: "object",
   description:
-    "An evaluation tree node in the same format returned by get_subject (grade, group, formula, alternatives, bonus, requirement). Keep existing node 'id' values to preserve entered grades.",
+    "Evaluation tree node (same format as get_subject; keep existing 'id' values to preserve entered grades). Formulas use ';' for args: min(a; b), max(a; b), si(a >= b; x; y).",
   properties: {
-    id: { type: "string", description: "Existing node id from get_subject (preserves entered grades on rename/move)." },
-    kind: {
-      type: "string",
-      enum: ["grade", "group", "formula", "alternatives", "bonus", "requirement"],
-      description: "Node kind (default: 'group' if children given, else 'grade').",
-    },
+    id: { type: "string" },
+    kind: { type: "string", enum: ["grade", "group", "formula", "alternatives", "bonus", "requirement"] },
     name: { type: "string" },
-    weight: { type: "number", description: "Weight inside a parent group, as a fraction (0.4) or percentage (40)." },
-    absorbed_by: { type: ["string", "null"], description: "Sibling id or name that absorbs unearned weight." },
-    absorbedBy: { type: ["string", "null"], description: "Alias of absorbed_by (from get_subject)." },
-    variable: { type: "string", description: "Variable symbol when inside a formula (e.g. 'P', 'F')." },
-    combination: {
-      type: "string",
-      description: "For groups: 'weightedAverage' (default), 'sum', 'max', 'min', 'bestOf(N)', or 'undecided'.",
-    },
-    scale_max: { type: "number", description: "Maximum grade for this leaf (default 10)." },
-    scaleMax: { type: "number", description: "Alias of scale_max (from get_subject)." },
-    final_exam: { type: "boolean", description: "Marks this grade as the final exam." },
-    isFinalExam: { type: "boolean", description: "Alias of final_exam (from get_subject)." },
+    weight: { type: "number", description: "Fraction (0.4) or % (40)." },
+    absorbed_by: { type: ["string", "null"] },
+    variable: { type: "string", description: "Symbol inside a formula (e.g. 'P', 'F')." },
+    combination: { type: "string", description: "'weightedAverage'|'sum'|'max'|'min'|'bestOf(N)'|'undecided'." },
+    scale_max: { type: "number" },
+    final_exam: { type: "boolean" },
     category: { type: "string", enum: ["exam", "quiz", "work", "other"] },
     minimum: MINIMUM_SCHEMA,
     recovery: RECOVERY_SCHEMA,
-    expression: { type: "string", description: "For formula nodes: arithmetic formula using children's variables (e.g. '0,3 * P + 0,7 * F')." },
-    description: { type: "string", description: "Requirement description, or branch condition in alternatives." },
+    expression: { type: "string" },
+    description: { type: "string" },
     pick_best: { type: "boolean" },
-    pickBest: { type: "boolean" },
     selected_branch: { type: "integer" },
-    selectedBranch: { type: "integer" },
     parent_cap: { type: "number" },
-    parentCap: { type: "number" },
     children: { type: "array", items: { type: "object" } },
   },
   required: ["name"],
@@ -239,7 +180,7 @@ export function checkUpdateItem(
     if (typeof args.name !== "string" || !args.name.trim()) {
       throw new Error("'name' must be a non-empty string.");
     }
-    newName = args.name.trim();
+    newName = args.name.trim().slice(0, MAX_NAME_LENGTH);
     if ((target.kind === "grade" || target.kind === "bonus") && fold(newName) !== fold(target.name)) {
       const existingLeaves = collectGradedOrLeafNames(tree, target);
       if (existingLeaves.has(fold(newName))) {
@@ -404,7 +345,7 @@ export function checkUpdateItem(
     }));
     afterPreview.parentGroupWeights = previewWeights.map((c) => ({
       ...(c.id ? { id: c.id } : {}),
-      name: c.id === target.id && target.id ? newName : c.name,
+      name: (target.id ? c.id === target.id : c.name === target.name) ? newName : c.name,
       weight: round4(c.weight),
     }));
   }
@@ -453,6 +394,8 @@ export function checkAddItem(
   const normalizedItem = normalizeEvaluationNode(rawItem as Record<string, unknown>, {
     siblingNodes: existingChildren,
     isRoot: false,
+    depth: 1,
+    counter: { count: 0 },
   });
 
   // Check duplicate leaf names across the subject tree.
@@ -599,6 +542,8 @@ export function checkSetEvaluation(
 
   const normalized = normalizeEvaluationNode(args.evaluation as Record<string, unknown>, {
     isRoot: true,
+    depth: 0,
+    counter: { count: 0 },
   });
 
   // Match old entered grades against stable IDs retained in the new tree.
@@ -652,16 +597,28 @@ export function normalizeEvaluationTreeForNewSubject(raw: unknown): EvaluationNo
   if (!raw || typeof raw !== "object") {
     throw new Error("'evaluation' must be an object describing the subject's evaluation tree.");
   }
-  return normalizeEvaluationNode(raw as Record<string, unknown>, { isRoot: true });
+  return normalizeEvaluationNode(raw as Record<string, unknown>, {
+    isRoot: true,
+    depth: 0,
+    counter: { count: 0 },
+  });
 }
 
 // MARK: - Tree normalization & validation
 
 function normalizeEvaluationNode(
   raw: Record<string, unknown>,
-  ctx: { isRoot: boolean; siblingNodes?: EvaluationNode[] },
+  ctx: { isRoot: boolean; siblingNodes?: EvaluationNode[]; depth: number; counter: { count: number } },
 ): EvaluationNodeSpec {
-  const name = typeof raw.name === "string" ? raw.name.trim() : "";
+  if (ctx.depth > MAX_TREE_DEPTH) {
+    throw new Error(`Evaluation tree exceeds maximum nesting depth (${MAX_TREE_DEPTH}).`);
+  }
+  ctx.counter.count += 1;
+  if (ctx.counter.count > MAX_TREE_NODES) {
+    throw new Error(`Evaluation tree exceeds maximum node count (${MAX_TREE_NODES}).`);
+  }
+
+  const name = typeof raw.name === "string" ? raw.name.trim().slice(0, MAX_NAME_LENGTH) : "";
   if (!name) throw new Error("Every evaluation item needs a non-empty 'name'.");
 
   const inferredKind = raw.kind ?? (raw.expression !== undefined ? "formula" : Array.isArray(raw.children) ? "group" : "grade");
@@ -726,7 +683,13 @@ function normalizeEvaluationNode(
         if (!childRaw || typeof childRaw !== "object") {
           throw new Error(`Every child of group '${name}' must be an object.`);
         }
-        children.push(normalizeEvaluationNode(childRaw, { isRoot: false }));
+        children.push(
+          normalizeEvaluationNode(childRaw, {
+            isRoot: false,
+            depth: ctx.depth + 1,
+            counter: ctx.counter,
+          }),
+        );
       }
 
       // Normalize weights in weightedAverage groups (supports both % and fractions) and validate sum = 100% ± 0.5%.
@@ -801,7 +764,11 @@ function normalizeEvaluationNode(
         if (!childRaw || typeof childRaw !== "object") {
           throw new Error(`Every variable in formula '${name}' must be an object.`);
         }
-        const child = normalizeEvaluationNode(childRaw, { isRoot: false });
+        const child = normalizeEvaluationNode(childRaw, {
+          isRoot: false,
+          depth: ctx.depth + 1,
+          counter: ctx.counter,
+        });
         if (!child.variable) {
           throw new Error(`Child '${child.name}' in formula '${name}' needs a 'variable' symbol (e.g. 'P', 'F').`);
         }
@@ -822,12 +789,23 @@ function normalizeEvaluationNode(
         throw new Error(`Alternatives '${name}' requires at least 2 branches in 'children'.`);
       }
       spec.children = (raw.children as Array<Record<string, unknown>>).map((b) =>
-        normalizeEvaluationNode(b, { isRoot: false }),
+        normalizeEvaluationNode(b, {
+          isRoot: false,
+          depth: ctx.depth + 1,
+          counter: ctx.counter,
+        }),
       );
       const pickBest = raw.pick_best !== undefined ? raw.pick_best : raw.pickBest;
       if (typeof pickBest === "boolean") spec.pickBest = pickBest;
       const sel = raw.selected_branch !== undefined ? raw.selected_branch : raw.selectedBranch;
-      if (typeof sel === "number" && Number.isInteger(sel)) spec.selectedBranch = sel;
+      if (sel !== undefined && sel !== null) {
+        if (typeof sel !== "number" || !Number.isInteger(sel) || sel < 0 || sel >= spec.children.length) {
+          throw new Error(
+            `Alternatives '${name}': selected_branch must be an integer between 0 and ${spec.children.length - 1}.`,
+          );
+        }
+        spec.selectedBranch = sel;
+      }
       break;
     }
 
@@ -1270,35 +1248,232 @@ function parseRecovery(raw: unknown): RecoverySpec {
   return parseRecovery(rule);
 }
 
-function validateFormulaExpression(expr: string, variables: Set<string>, nodeName: string): void {
-  // Check balanced parentheses and ensure all referenced identifiers exist in `variables`.
-  let depth = 0;
-  for (const ch of expr) {
-    if (ch === "(") depth++;
-    else if (ch === ")") {
-      depth--;
-      if (depth < 0) throw new Error(`Invalid formula in '${nodeName}': unmatched ')'.`);
-    }
-  }
-  if (depth !== 0) throw new Error(`Invalid formula in '${nodeName}': unclosed '('.`);
+const MAX_FORMULA_DEPTH = 40;
+const MAX_FORMULA_OPS = 60;
+const LETTER_RE = /\p{L}/u;
+const IDENT_CHAR_RE = /[\p{L}\p{N}_]/u;
 
-  const functions = new Set(["min", "mín", "max", "máx", "si", "if"]);
-  const identRe = /[A-Za-zÀ-ÿ_][A-Za-zÀ-ÿ0-9_]*/g;
-  let m: RegExpExecArray | null;
-  while ((m = identRe.exec(expr)) !== null) {
-    const token = m[0];
-    const after = expr.slice(m.index + token.length).trimStart();
-    if (after.startsWith("(")) {
-      if (!functions.has(token.toLowerCase())) {
-        throw new Error(`Unknown function '${token}' in formula '${nodeName}'. Allowed: min, max, si.`);
-      }
-      continue;
+/**
+ * Full syntax & semantic validator mirroring `Sources/Engine/FormulaText.swift`.
+ * Supports `+ - − * / · × ÷`, decimal `.` or `,`, `min(a; b)` / `max(a; b)`,
+ * and `si(a >= b; then; else)` (also `<=`, `≥`, `≤`).
+ */
+export function validateFormulaExpression(expr: string, variables: Set<string>, nodeName: string): void {
+  const chars = Array.from(expr);
+  let i = 0;
+  let depth = 0;
+  let ops = 0;
+
+  const peek = (): string | undefined => (i < chars.length ? chars[i] : undefined);
+  const skipSpaces = () => {
+    while (i < chars.length && /\s/.test(chars[i])) i++;
+  };
+  const countOp = () => {
+    ops++;
+    if (ops > MAX_FORMULA_OPS) {
+      throw new Error(`Formula in '${nodeName}' is too long (max ${MAX_FORMULA_OPS} operations).`);
     }
-    if (!variables.has(token)) {
-      throw new Error(
-        `Unknown variable '${token}' in formula '${nodeName}'. Declared variables: ${Array.from(variables).join(", ")}.`,
+  };
+  const unexpected = (c: string): Error => {
+    if (c === ",") {
+      return new Error(
+        `Invalid formula in '${nodeName}': separate function arguments with ';' (comma is for decimals), e.g. min(a; b).`,
       );
     }
+    if (c === ")") return new Error(`Invalid formula in '${nodeName}': unmatched ')'.`);
+    if (c === ">" || c === "<") {
+      return new Error(`Invalid formula in '${nodeName}': use '>=' or '<=' for comparisons inside si(...).`);
+    }
+    return new Error(`Invalid formula in '${nodeName}': unexpected '${c}'.`);
+  };
+  const matchToken = (token: string): boolean => {
+    const t = Array.from(token);
+    if (i + t.length > chars.length) return false;
+    for (let k = 0; k < t.length; k++) {
+      if (chars[i + k] !== t[k]) return false;
+    }
+    i += t.length;
+    return true;
+  };
+
+  function parseExpression(): void {
+    parseTerm();
+    while (true) {
+      skipSpaces();
+      const c = peek();
+      if (c === "+" || c === "-" || c === "−") {
+        i++;
+        countOp();
+        parseTerm();
+      } else {
+        return;
+      }
+    }
+  }
+
+  function parseTerm(): void {
+    parseUnary();
+    while (true) {
+      skipSpaces();
+      const c = peek();
+      if (c === "*" || c === "/" || c === "·" || c === "×" || c === "÷") {
+        i++;
+        countOp();
+        parseUnary();
+      } else {
+        return;
+      }
+    }
+  }
+
+  function parseUnary(): void {
+    skipSpaces();
+    const c = peek();
+    if (c === "-" || c === "−") {
+      i++;
+      depth++;
+      if (depth > MAX_FORMULA_DEPTH) {
+        throw new Error(`Invalid formula in '${nodeName}': too many nested unary signs.`);
+      }
+      countOp();
+      parseUnary();
+      depth--;
+      return;
+    }
+    parsePrimary();
+  }
+
+  function parsePrimary(): void {
+    depth++;
+    if (depth > MAX_FORMULA_DEPTH) {
+      throw new Error(`Invalid formula in '${nodeName}': too many nested parentheses.`);
+    }
+    skipSpaces();
+    const c = peek();
+    if (c === undefined) {
+      throw new Error(`Invalid formula in '${nodeName}': unexpected end of expression.`);
+    }
+    if (c === "(") {
+      i++;
+      parseExpression();
+      skipSpaces();
+      if (peek() !== ")") {
+        throw new Error(`Invalid formula in '${nodeName}': unclosed '('.`);
+      }
+      i++;
+      depth--;
+      return;
+    }
+    if ((c >= "0" && c <= "9") || c === "." || c === ",") {
+      parseNumber();
+      depth--;
+      return;
+    }
+    if (LETTER_RE.test(c) || c === "_") {
+      parseName();
+      depth--;
+      return;
+    }
+    throw unexpected(c);
+  }
+
+  function parseNumber(): void {
+    let text = "";
+    let sawSep = false;
+    while (i < chars.length) {
+      const c = chars[i];
+      if (c >= "0" && c <= "9") {
+        text += c;
+      } else if ((c === "." || c === ",") && !sawSep) {
+        sawSep = true;
+        text += ".";
+      } else {
+        break;
+      }
+      i++;
+    }
+    if (!text || text === "." || Number.isNaN(Number(text))) {
+      throw new Error(`Invalid number '${text}' in formula '${nodeName}'.`);
+    }
+  }
+
+  function parseArguments(): number {
+    let count = 0;
+    skipSpaces();
+    if (peek() === ")") {
+      i++;
+      return 0;
+    }
+    while (true) {
+      parseExpression();
+      count++;
+      skipSpaces();
+      const c = peek();
+      if (c === ";") {
+        i++;
+      } else if (c === ")") {
+        i++;
+        return count;
+      } else if (c !== undefined) {
+        throw unexpected(c);
+      } else {
+        throw new Error(`Invalid formula in '${nodeName}': unclosed '('.`);
+      }
+    }
+  }
+
+  function parseName(): void {
+    let name = "";
+    while (i < chars.length && IDENT_CHAR_RE.test(chars[i])) {
+      name += chars[i];
+      i++;
+    }
+    skipSpaces();
+    if (peek() === "(") {
+      i++;
+      countOp();
+      const lower = name.toLowerCase();
+      if (lower === "min" || lower === "mín" || lower === "max" || lower === "máx") {
+        const argCount = parseArguments();
+        if (argCount !== 2) {
+          throw new Error(`Function '${name}' in formula '${nodeName}' requires 2 arguments separated by ';'.`);
+        }
+        return;
+      }
+      if (lower === "si" || lower === "if") {
+        parseExpression();
+        skipSpaces();
+        if (!matchToken(">=") && !matchToken("≥") && !matchToken("<=") && !matchToken("≤")) {
+          throw new Error(
+            `Function '${name}' in formula '${nodeName}' must start with a comparison using '>=' or '<=', e.g. si(E >= 4; then; else).`,
+          );
+        }
+        parseExpression();
+        skipSpaces();
+        if (peek() !== ";") {
+          throw new Error(`Function '${name}' in formula '${nodeName}' requires 3 parts separated by ';'.`);
+        }
+        i++;
+        const restCount = parseArguments();
+        if (restCount !== 2) {
+          throw new Error(`Function '${name}' in formula '${nodeName}' requires 3 parts separated by ';'.`);
+        }
+        return;
+      }
+      throw new Error(`Unknown function '${name}' in formula '${nodeName}'. Allowed: min, max, si.`);
+    }
+    if (!variables.has(name)) {
+      throw new Error(
+        `Unknown variable '${name}' in formula '${nodeName}'. Declared variables: ${Array.from(variables).join(", ")}.`,
+      );
+    }
+  }
+
+  parseExpression();
+  skipSpaces();
+  const leftover = peek();
+  if (leftover !== undefined) {
+    throw unexpected(leftover);
   }
 }
 
@@ -1480,10 +1655,6 @@ function summarizeTreeForPreview(node: EvaluationNode): Record<string, unknown> 
   const out = summarizeNodeForPreview(node);
   if (node.children?.length) out.children = node.children.map(summarizeTreeForPreview);
   return out;
-}
-
-function fold(text: string): string {
-  return text.normalize("NFD").replace(/[\u0300-\u036f]/g, "").toLowerCase();
 }
 
 function round4(value: number): number {

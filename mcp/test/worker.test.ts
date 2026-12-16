@@ -371,9 +371,9 @@ describe("grade-mcp worker", () => {
     assert.equal(getAuth.status, 200);
     const html = await getAuth.text();
     assert.match(html, /Claude/);
-    assert.match(html, /solo lectura/i);
+    assert.match(html, /Permitir también proponer cambios/i);
 
-    // 6. Grade generates a 6-digit pairing code; user submits it with hyphen.
+    // 6. Grade generates an 8-char pairing code; user submits it with hyphen and opts into read+write.
     const pairRes = await req(
       env,
       "/api/pair",
@@ -381,7 +381,9 @@ describe("grade-mcp worker", () => {
       now,
     );
     assert.equal(pairRes.status, 201);
-    const { formattedCode } = (await pairRes.json()) as { code: string; formattedCode: string };
+    const { code, formattedCode } = (await pairRes.json()) as { code: string; formattedCode: string };
+    assert.equal(code.length, 8);
+    assert.match(formattedCode, /^[23456789A-HJ-NP-Z]{4}-[23456789A-HJ-NP-Z]{4}$/);
 
     const form = new FormData();
     form.set("client_id", clientId);
@@ -389,6 +391,7 @@ describe("grade-mcp worker", () => {
     form.set("code_challenge", challenge);
     form.set("state", "xyz");
     form.set("pairing_code", formattedCode);
+    form.set("allow_write", "1");
 
     const postAuth = await req(env, "/oauth/authorize", { method: "POST", body: form }, now);
     assert.equal(postAuth.status, 302);
@@ -471,7 +474,7 @@ describe("grade-mcp worker", () => {
     assert.equal(notif.status, 202);
 
     const listTools = await (await mcpCall("tools/list")).json() as {
-      result: { tools: Array<{ name: string }> };
+      result: { tools: Array<{ name: string; annotations?: { readOnlyHint?: boolean } }> };
     };
     assert.deepEqual(
       listTools.result.tools.map((t) => t.name),
@@ -480,24 +483,18 @@ describe("grade-mcp worker", () => {
         "get_subject",
         "upcoming_dates",
         "get_schedule",
-        "get_record",
         "set_grade",
         "set_date",
         "set_notes",
         "add_subject",
-        "update_item",
-        "add_item",
-        "remove_item",
-        "set_evaluation",
-        "set_schedule",
-        "add_class",
-        "change_class",
-        "remove_class",
+        "edit_evaluation",
+        "edit_schedule",
         "list_changes",
       ],
     );
+    assert.equal(listTools.result.tools[0].annotations?.readOnlyHint, true);
 
-    // list_subjects filtered by year
+    // list_subjects filtered by year (also returns overall academic record)
     const subjectsResp = await (
       await mcpCall("tools/call", { name: "list_subjects", arguments: { year: 2 } })
     ).json() as { result: { content: Array<{ text: string }> } };
@@ -505,6 +502,7 @@ describe("grade-mcp worker", () => {
     assert.equal(subjectsData.count, 1);
     assert.equal(subjectsData.subjects[0].name, "Estadística");
     assert.equal(subjectsData.subjects[0].neededAverage, 2.97);
+    assert.equal(subjectsData.record.average, 7.45);
 
     // get_subject with accent-insensitive partial match
     const subjResp = await (
@@ -722,7 +720,7 @@ describe("grade-mcp worker", () => {
       headers: { Authorization: `Bearer ${token.token}`, "Content-Type": "application/json" },
       body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" }),
     })).json() as { result: { tools: Array<{ name: string }> } };
-    for (const name of ["set_grade", "set_date", "set_notes", "add_subject", "set_schedule", "add_class", "change_class", "remove_class", "list_changes"]) {
+    for (const name of ["set_grade", "set_date", "set_notes", "add_subject", "edit_evaluation", "edit_schedule", "list_changes"]) {
       assert.ok(tools.result.tools.some((t) => t.name === name), name);
     }
 
@@ -969,13 +967,13 @@ describe("grade-mcp worker", () => {
     assert.match(html, /--surface:\s*#1c1c1e/);
     assert.match(html, /\.card\s*\{[^}]*background:\s*var\(--surface\)/);
 
-    // Invalid code returns a clear error on the first POST, also without form-action block.
+    // Invalid 8-char code returns a clear error on the first POST, also without form-action block.
     const badForm = new FormData();
     badForm.set("client_id", clientId);
     badForm.set("redirect_uri", "https://claude.ai/api/mcp/auth_callback");
     badForm.set("code_challenge", challenge);
     badForm.set("state", "abc");
-    badForm.set("pairing_code", "123-456");
+    badForm.set("pairing_code", "ABCD-EFGH");
     const badRes = await req(env, "/oauth/authorize", { method: "POST", body: badForm }, now);
     assert.equal(badRes.status, 400);
     assert.doesNotMatch(badRes.headers.get("Content-Security-Policy") ?? "", /form-action/i);
@@ -1258,5 +1256,479 @@ describe("grade-mcp worker", () => {
     });
     assert.ok(!addFull.isError);
     assert.equal(JSON.parse(addFull.content[0].text).queued, true);
+  });
+
+  it("enforces security hardening: redirect_uri validation, rate limits, CORS scoping, origin checks, and malformed input guards", async () => {
+    const env = createTestEnv();
+    const now = new Date("2026-12-16T09:00:00Z");
+
+    // 1. Unsafe redirect URIs rejected during DCR (including plaintext non-localhost http://).
+    const badRedirects = [
+      "http://evil.example.com/cb",
+      "javascript:alert(1)",
+      "data:text/html,<h1>hi</h1>",
+      "file:///etc/passwd",
+      "vbscript:msgbox(1)",
+      "https://user:pass@claude.ai/cb",
+      "https://claude.ai/cb#fragment",
+    ];
+    for (let i = 0; i < badRedirects.length; i++) {
+      const r = await req(
+        env,
+        "/oauth/register",
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json", "CF-Connecting-IP": `198.51.100.${i + 1}` },
+          body: JSON.stringify({ client_name: "Bad", redirect_uris: [badRedirects[i]] }),
+        },
+        now,
+      );
+      assert.equal(r.status, 400, `Expected 400 for ${badRedirects[i]}`);
+    }
+
+    // Valid custom scheme + localhost http + https accepted.
+    const goodDcr = await req(
+      env,
+      "/oauth/register",
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "CF-Connecting-IP": "198.51.100.50" },
+        body: JSON.stringify({
+          client_name: "Cursor",
+          redirect_uris: ["cursor://oauth/cb", "http://localhost:9999/cb", "https://claude.ai/cb"],
+        }),
+      },
+      now,
+    );
+    assert.equal(goodDcr.status, 201);
+    const { client_id: clientId } = (await goodDcr.json()) as { client_id: string };
+
+    // 2. Cross-origin POST to /oauth/authorize rejected with 403; malformed body returns 400 (not 500).
+    const xOrigin = await req(
+      env,
+      "/oauth/authorize",
+      {
+        method: "POST",
+        headers: { Origin: "https://evil.example.com", "CF-Connecting-IP": "198.51.100.51" },
+        body: new FormData(),
+      },
+      now,
+    );
+    assert.equal(xOrigin.status, 403);
+
+    const badFormBody = await req(
+      env,
+      "/oauth/authorize",
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "CF-Connecting-IP": "198.51.100.52" },
+        body: "{not-form-data",
+      },
+      now,
+    );
+    assert.equal(badFormBody.status, 400);
+
+    // 3. Rate limiting on POST /oauth/authorize blocks brute force after 10 attempts per IP.
+    const challenge = await sha256Base64Url("rate-limit-pkce-verifier-123456");
+    for (let attempt = 0; attempt < 10; attempt++) {
+      const f = new FormData();
+      f.set("client_id", clientId);
+      f.set("redirect_uri", "https://claude.ai/cb");
+      f.set("code_challenge", challenge);
+      f.set("pairing_code", "AAAA-BBBB");
+      const r = await req(
+        env,
+        "/oauth/authorize",
+        { method: "POST", headers: { "CF-Connecting-IP": "203.0.113.10" }, body: f },
+        now,
+      );
+      assert.equal(r.status, 400);
+    }
+    const fBlocked = new FormData();
+    fBlocked.set("client_id", clientId);
+    fBlocked.set("redirect_uri", "https://claude.ai/cb");
+    fBlocked.set("code_challenge", challenge);
+    fBlocked.set("pairing_code", "AAAA-BBBB");
+    const rateLimited = await req(
+      env,
+      "/oauth/authorize",
+      { method: "POST", headers: { "CF-Connecting-IP": "203.0.113.10" }, body: fBlocked },
+      now,
+    );
+    assert.equal(rateLimited.status, 429);
+    assert.ok(rateLimited.headers.get("Retry-After"));
+
+    // 4. Rate limiting on POST /api/channels (10/hour per IP).
+    for (let i = 0; i < 10; i++) {
+      const ch = await req(
+        env,
+        "/api/channels",
+        { method: "POST", headers: { "CF-Connecting-IP": "203.0.113.20" } },
+        now,
+      );
+      assert.equal(ch.status, 201);
+      // /api/* must NOT expose wildcard CORS.
+      assert.equal(ch.headers.get("Access-Control-Allow-Origin"), null);
+    }
+    const ch11 = await req(
+      env,
+      "/api/channels",
+      { method: "POST", headers: { "CF-Connecting-IP": "203.0.113.20" } },
+      now,
+    );
+    assert.equal(ch11.status, 429);
+
+    // 5. Malformed percent-encoding in path params returns 400 (not 500), and DELETE /mcp requires auth.
+    assert.equal((await req(env, "/api/tokens/%ZZ", { method: "DELETE" }, now)).status, 400);
+    assert.equal((await req(env, "/api/operations/%ZZ", { method: "POST" }, now)).status, 400);
+    assert.equal((await req(env, "/mcp", { method: "DELETE" }, now)).status, 401);
+
+    // 6. /mcp DOES expose CORS, and rejects oversized JSON-RPC batches (>20).
+    const { writeToken } = (await (
+      await req(env, "/api/channels", { method: "POST", headers: { "CF-Connecting-IP": "203.0.113.30" } }, now)
+    ).json()) as { writeToken: string };
+    const { token } = (await (
+      await req(
+        env,
+        "/api/tokens",
+        {
+          method: "POST",
+          headers: { Authorization: `Bearer ${writeToken}`, "Content-Type": "application/json" },
+          body: JSON.stringify({ name: "BatchTest" }),
+        },
+        now,
+      )
+    ).json()) as { token: string };
+    const hugeBatch = Array.from({ length: 21 }, (_, idx) => ({ jsonrpc: "2.0", id: idx + 1, method: "ping" }));
+    const batchRes = await req(
+      env,
+      "/mcp",
+      {
+        method: "POST",
+        headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
+        body: JSON.stringify(hugeBatch),
+      },
+      now,
+    );
+    assert.equal(batchRes.status, 400);
+    assert.equal(batchRes.headers.get("Access-Control-Allow-Origin"), "*");
+  });
+
+  it("enforces read-only vs read+write scopes, hides write tools when read-only, and throttles last_used_at", async () => {
+    const env = createTestEnv();
+    const t0 = new Date("2026-12-16T09:00:00Z");
+
+    const { writeToken } = (await (await req(env, "/api/channels", { method: "POST" }, t0)).json()) as {
+      writeToken: string;
+    };
+    const auth = { Authorization: `Bearer ${writeToken}` };
+    await req(
+      env,
+      "/api/snapshot",
+      { method: "PUT", headers: { ...auth, "Content-Type": "application/json" }, body: JSON.stringify(sampleSnapshot()) },
+      t0,
+    );
+
+    // Read-only personal token: tools/list returns ONLY the 4 read tools and blocks writes.
+    const roToken = (await (
+      await req(
+        env,
+        "/api/tokens",
+        {
+          method: "POST",
+          headers: { ...auth, "Content-Type": "application/json" },
+          body: JSON.stringify({ name: "ReadOnlyAI", canWrite: false }),
+        },
+        t0,
+      )
+    ).json()) as { id: string; token: string; scope: string };
+    assert.equal(roToken.scope, "read");
+
+    const roTools = (await (
+      await req(
+        env,
+        "/mcp",
+        {
+          method: "POST",
+          headers: { Authorization: `Bearer ${roToken.token}`, "Content-Type": "application/json" },
+          body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" }),
+        },
+        t0,
+      )
+    ).json()) as { result: { tools: Array<{ name: string }> } };
+    assert.deepEqual(
+      roTools.result.tools.map((t) => t.name),
+      ["list_subjects", "get_subject", "upcoming_dates", "get_schedule"],
+    );
+
+    const blockedWrite = (await (
+      await req(
+        env,
+        "/mcp",
+        {
+          method: "POST",
+          headers: { Authorization: `Bearer ${roToken.token}`, "Content-Type": "application/json" },
+          body: JSON.stringify({
+            jsonrpc: "2.0",
+            id: 2,
+            method: "tools/call",
+            params: { name: "set_notes", arguments: { subject: "Estadística", text: "nope" } },
+          }),
+        },
+        t0,
+      )
+    ).json()) as { result: { isError?: boolean; content: Array<{ text: string }> } };
+    assert.equal(blockedWrite.result.isError, true);
+    assert.match(blockedWrite.result.content[0].text, /read-only/i);
+
+    // last_used_at is throttled: call 10s later does not update it; call 61s later does.
+    const t10 = new Date(t0.getTime() + 10_000);
+    await req(
+      env,
+      "/mcp",
+      {
+        method: "POST",
+        headers: { Authorization: `Bearer ${roToken.token}`, "Content-Type": "application/json" },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 3, method: "ping" }),
+      },
+      t10,
+    );
+    const listAt10 = (await (await req(env, "/api/tokens", { headers: auth }, t10)).json()) as {
+      tokens: Array<{ id: string; lastUsedAt: number }>;
+    };
+    assert.equal(listAt10.tokens[0].lastUsedAt, t0.getTime());
+
+    const t61 = new Date(t0.getTime() + 61_000);
+    await req(
+      env,
+      "/mcp",
+      {
+        method: "POST",
+        headers: { Authorization: `Bearer ${roToken.token}`, "Content-Type": "application/json" },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 4, method: "ping" }),
+      },
+      t61,
+    );
+    const listAt61 = (await (await req(env, "/api/tokens", { headers: auth }, t61)).json()) as {
+      tokens: Array<{ id: string; lastUsedAt: number }>;
+    };
+    assert.equal(listAt61.tokens[0].lastUsedAt, t61.getTime());
+
+    // Turning allowsChanges: false also hides write tools from a read+write token.
+    const rwToken = (await (
+      await req(
+        env,
+        "/api/tokens",
+        {
+          method: "POST",
+          headers: { ...auth, "Content-Type": "application/json" },
+          body: JSON.stringify({ name: "FullAI", canWrite: true }),
+        },
+        t61,
+      )
+    ).json()) as { token: string };
+    await req(
+      env,
+      "/api/snapshot",
+      {
+        method: "PUT",
+        headers: { ...auth, "Content-Type": "application/json" },
+        body: JSON.stringify({ ...sampleSnapshot(), allowsChanges: false }),
+      },
+      t61,
+    );
+    const hiddenTools = (await (
+      await req(
+        env,
+        "/mcp",
+        {
+          method: "POST",
+          headers: { Authorization: `Bearer ${rwToken.token}`, "Content-Type": "application/json" },
+          body: JSON.stringify({ jsonrpc: "2.0", id: 5, method: "tools/list" }),
+        },
+        t61,
+      )
+    ).json()) as { result: { tools: Array<{ name: string }> } };
+    assert.equal(hiddenTools.result.tools.length, 4);
+  });
+
+  it("handles consolidated edit_evaluation / edit_schedule, Unicode formulas, bonus grades, timezone schedules, and strict validations", async () => {
+    const env = createTestEnv();
+    // 23:30 UTC on Monday Dec 14 = 00:30 CET on Tuesday Dec 15 in Europe/Madrid!
+    const now = new Date("2026-12-14T23:30:00Z");
+
+    const { writeToken } = (await (await req(env, "/api/channels", { method: "POST" }, now)).json()) as {
+      writeToken: string;
+    };
+    const auth = { Authorization: `Bearer ${writeToken}` };
+    const snap = sampleSnapshot();
+    snap.timeZone = "Europe/Madrid";
+    // Add a bonus node to Estructura de Computadores
+    snap.courses[0].subjects[0].ordinary.evaluation.children!.push({
+      id: "item-bonus",
+      kind: "bonus",
+      name: "Participación",
+      scaleMax: 1,
+      parentCap: 10,
+    });
+    await req(
+      env,
+      "/api/snapshot",
+      { method: "PUT", headers: { ...auth, "Content-Type": "application/json" }, body: JSON.stringify(snap) },
+      now,
+    );
+    const { token } = (await (
+      await req(
+        env,
+        "/api/tokens",
+        { method: "POST", headers: { ...auth, "Content-Type": "application/json" }, body: JSON.stringify({ name: "Claude" }) },
+        now,
+      )
+    ).json()) as { token: string };
+
+    const call = async (name: string, args: Record<string, unknown>) => {
+      const res = await req(
+        env,
+        "/mcp",
+        {
+          method: "POST",
+          headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
+          body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name, arguments: args } }),
+        },
+        now,
+      );
+      return ((await res.json()) as { result: { content: Array<{ text: string }>; isError?: boolean } }).result;
+    };
+
+    // 1. Timezone-aware "hoy" at 23:30 UTC = Tuesday 2026-12-15 in Europe/Madrid (no classes on Tuesday).
+    const todaySched = JSON.parse((await call("get_schedule", { day: "hoy" })).content[0].text);
+    assert.equal(todaySched.date, "2026-12-15");
+    assert.equal(todaySched.schedule.classes.length, 0);
+
+    // 2. Exact date lookup resolves free days (2026-12-07 is Puente) and active weekday classes (2026-12-14 is Monday).
+    const freeDaySched = JSON.parse((await call("get_schedule", { date: "2026-12-07" })).content[0].text);
+    assert.equal(freeDaySched.schedule.isFreeDay, true);
+    assert.equal(freeDaySched.schedule.freeDayName, "Puente");
+    assert.equal(freeDaySched.schedule.classes.length, 0);
+
+    const mondaySched = JSON.parse((await call("get_schedule", { date: "2026-12-14" })).content[0].text);
+    assert.equal(mondaySched.schedule.classes.length, 1);
+    assert.equal(mondaySched.schedule.classes[0].room, "Aula 2.1");
+
+    // 3. Formula parser accepts Unicode ×, ÷, −, ';' args, and si(a >= b; x; y), and rejects commas as arg separators!
+    const unicodeFormula = await call("edit_evaluation", {
+      action: "update",
+      subject: "Estadística",
+      item: "Nota final",
+      expression: "P + C + 0,1 × (8 − C) × F",
+      dry_run: true,
+    });
+    assert.equal(unicodeFormula.isError, undefined);
+
+    const siFormula = await call("edit_evaluation", {
+      action: "update",
+      subject: "Estadística",
+      item: "Nota final",
+      expression: "si(F >= 4; max(F; 0,4 × P + 0,6 × F); min(F; 4,5))",
+      dry_run: true,
+    });
+    assert.equal(siFormula.isError, undefined);
+
+    const badCommaFormula = await call("edit_evaluation", {
+      action: "update",
+      subject: "Estadística",
+      item: "Nota final",
+      expression: "max(P, F)",
+    });
+    assert.equal(badCommaFormula.isError, true);
+    assert.match(badCommaFormula.content[0].text, /';'/);
+
+    // 4. set_grade supports bonus items!
+    const bonusGrade = await call("set_grade", {
+      subject: "Estructura de Computadores",
+      item: "Participación",
+      value: 0.75,
+    });
+    assert.equal(bonusGrade.isError, undefined);
+
+    // 5. set_date validates real calendar dates, end >= date, and routes isFinalExam leaf to sitting exam date.
+    assert.equal((await call("set_date", { subject: "Estadística", date: "2026-02-31T99:99" })).isError, true);
+    assert.equal(
+      (await call("set_date", { subject: "Estadística", date: "2027-01-14T12:00", end: "2027-01-14T09:00" })).isError,
+      true,
+    );
+    const examLeafDate = await call("set_date", {
+      subject: "Estadística",
+      item: "Examen final",
+      date: "2027-01-20T09:00",
+      end: "2027-01-20T12:00",
+    });
+    assert.equal(examLeafDate.isError, undefined);
+
+    // 6. edit_schedule validates no-op change_class, missing class on day, and partial start_date > existing endDate.
+    assert.equal(
+      (await call("edit_schedule", { action: "change_class", subject: "Estadística", date: "2026-12-14" })).isError,
+      true,
+    );
+    assert.equal(
+      (await call("edit_schedule", {
+        action: "change_class",
+        subject: "Estadística",
+        date: "2026-12-15",
+        cancelled: true,
+      })).isError,
+      true,
+    );
+    assert.equal(
+      (await call("edit_schedule", { action: "configure", start_date: "2027-02-01" })).isError,
+      true,
+    );
+    const okCancel = await call("edit_schedule", {
+      action: "change_class",
+      subject: "Estadística",
+      date: "2026-12-14",
+      cancelled: true,
+    });
+    assert.equal(okCancel.isError, undefined);
+
+    // 7. add_subject rejects duplicate flat item names.
+    assert.equal(
+      (await call("add_subject", {
+        name: "Sistemas",
+        year: 2,
+        items: [{ name: "Parcial", weight: 50 }, { name: "parcial", weight: 50 }],
+      })).isError,
+      true,
+    );
+
+    // 8. Check queued operations translated to canonical Swift tool names and idempotent completion.
+    const ops = (await (await req(env, "/api/operations", { headers: auth }, now)).json()) as {
+      operations: Array<{ id: string; tool: string; args: Record<string, unknown> }>;
+    };
+    assert.deepEqual(
+      ops.operations.map((o) => o.tool),
+      ["set_grade", "set_date", "change_class"],
+    );
+    assert.equal(ops.operations[0].args.item, "Participación");
+    assert.equal(ops.operations[0].args.outOf, 1);
+    assert.equal(ops.operations[1].args.item, null); // final exam routed to sitting exam date
+
+    const firstAck = await req(
+      env,
+      `/api/operations/${ops.operations[0].id}`,
+      { method: "POST", headers: { ...auth, "Content-Type": "application/json" }, body: JSON.stringify({ status: "applied" }) },
+      now,
+    );
+    assert.equal(firstAck.status, 200);
+    // Second completion call is idempotent and does not overwrite applied -> failed.
+    const secondAck = await req(
+      env,
+      `/api/operations/${ops.operations[0].id}`,
+      { method: "POST", headers: { ...auth, "Content-Type": "application/json" }, body: JSON.stringify({ status: "failed" }) },
+      now,
+    );
+    assert.equal(secondAck.status, 200);
+    const secondAckBody = (await secondAck.json()) as { status: string };
+    assert.equal(secondAckBody.status, "applied");
   });
 });

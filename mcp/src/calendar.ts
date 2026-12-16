@@ -1,5 +1,5 @@
 import { authenticateWriter, jsonResponse } from "./channels.ts";
-import { randomToken, randomUUID, sha256Hex } from "./crypto.ts";
+import { randomToken, randomUUID, readTextLimited, sha256Hex } from "./crypto.ts";
 import type { D1Database } from "./types.ts";
 
 // Subscribable calendars: a user can have several (one with everything, one with the timetable
@@ -54,10 +54,11 @@ export async function handlePutCalendar(
 ): Promise<Response> {
   const auth = await authenticateWriter(request, db);
   if (!auth) return jsonResponse({ error: "unauthorized" }, 401);
-  const ics = await request.text();
-  if (new TextEncoder().encode(ics).byteLength > MAX_CALENDAR_BYTES) {
+  const read = await readTextLimited(request, MAX_CALENDAR_BYTES);
+  if ("tooLarge" in read) {
     return jsonResponse({ error: "payload_too_large" }, 413);
   }
+  const ics = read.text;
   if (!ics.startsWith("BEGIN:VCALENDAR") || !ics.trimEnd().endsWith("END:VCALENDAR")) {
     return jsonResponse({ error: "invalid_calendar" }, 400);
   }
@@ -106,17 +107,38 @@ export async function handleGetFeed(
 ): Promise<Response> {
   const token = FEED_PATH.exec(path)?.[1];
   if (!token) return jsonResponse({ error: "not_found" }, 404);
+  const hash = await sha256Hex(token);
+
+  // Avoid loading the full .ics blob on conditional 304 polling requests.
+  const ifNoneMatch = request.headers.get("If-None-Match");
+  if (ifNoneMatch) {
+    const meta = await db
+      .prepare("SELECT updated_at, ics IS NOT NULL AS has_ics FROM calendars WHERE token_hash = ?")
+      .bind(hash)
+      .first<{ updated_at: number | null; has_ics: number }>();
+    if (!meta || !meta.has_ics) {
+      return new Response("Not found\n", {
+        status: 404,
+        headers: { "Content-Type": "text/plain; charset=utf-8", "X-Content-Type-Options": "nosniff" },
+      });
+    }
+    const etag = `"${meta.updated_at ?? 0}"`;
+    if (ifNoneMatch === etag) {
+      return new Response(null, { status: 304, headers: { ETag: etag, "Cache-Control": "no-cache" } });
+    }
+  }
+
   const row = await db
     .prepare("SELECT ics, updated_at FROM calendars WHERE token_hash = ?")
-    .bind(await sha256Hex(token))
+    .bind(hash)
     .first<{ ics: string | null; updated_at: number | null }>();
   if (!row || !row.ics) {
-    return new Response("Not found\n", { status: 404, headers: { "Content-Type": "text/plain; charset=utf-8" } });
+    return new Response("Not found\n", {
+      status: 404,
+      headers: { "Content-Type": "text/plain; charset=utf-8", "X-Content-Type-Options": "nosniff" },
+    });
   }
   const etag = `"${row.updated_at ?? 0}"`;
-  if (request.headers.get("If-None-Match") === etag) {
-    return new Response(null, { status: 304, headers: { ETag: etag } });
-  }
   return new Response(request.method === "HEAD" ? null : row.ics, {
     status: 200,
     headers: {
@@ -125,6 +147,7 @@ export async function handleGetFeed(
       ETag: etag,
       "Cache-Control": "no-cache",
       "X-Robots-Tag": "noindex",
+      "X-Content-Type-Options": "nosniff",
     },
   });
 }
@@ -142,7 +165,7 @@ export async function handleDeleteSnapshot(
   await db.prepare("DELETE FROM oauth_tokens WHERE channel_id = ?").bind(auth.channelId).run();
   await db.prepare("DELETE FROM operations WHERE channel_id = ?").bind(auth.channelId).run();
   await db
-    .prepare("UPDATE channels SET snapshot_json = NULL, updated_at = NULL WHERE id = ?")
+    .prepare("UPDATE channels SET snapshot_json = NULL, allows_changes = NULL, updated_at = NULL WHERE id = ?")
     .bind(auth.channelId)
     .run();
   return jsonResponse({ ok: true });

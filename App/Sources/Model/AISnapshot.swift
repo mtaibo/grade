@@ -19,6 +19,8 @@ struct AISnapshot: Codable, Equatable, Sendable {
     var archives: [ArchiveSummary]
     /// The user lets AIs change Grade (Conectar con IA → Permitir cambios); `nil` = yes.
     var allowsChanges: Bool? = nil
+    /// IANA time zone identifier of the device that generated this snapshot (e.g. "Europe/Madrid").
+    var timeZone: String? = nil
 
     nonisolated static var encoder: JSONEncoder {
         let encoder = JSONEncoder()
@@ -421,7 +423,8 @@ extension Library {
             dates: dates,
             activeScheduleID: activeScheduleID,
             schedules: scheduleSnapshots,
-            archives: archiveSummaries
+            archives: archiveSummaries,
+            timeZone: TimeZone.current.identifier
         )
     }
 
