@@ -61,7 +61,7 @@ struct AIConnectView: View {
                     Text("Cambios de la IA")
                 } footer: {
                     Text(connection.allowsChanges
-                         ? "La IA puede poner notas y fechas, cambiar las notas de una asignatura, añadir asignaturas o cambiar cómo se evalúan. Grade los aplica en cuanto se abre (al momento si ya lo está) y aquí puedes deshacer cada uno."
+                         ? "La IA puede poner notas y fechas, cambiar las notas de una asignatura, añadir asignaturas y clases o cambiar una clase un día. Grade los aplica en cuanto se abre (al momento si ya lo está) y aquí puedes deshacer cada uno."
                          : "La IA solo puede leer tus datos.")
                 }
 

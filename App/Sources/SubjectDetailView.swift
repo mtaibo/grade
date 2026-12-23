@@ -16,6 +16,8 @@ struct SubjectDetailView: View {
     @Environment(\.dismiss) private var dismiss
     @State private var isEditing = false
     @State private var isEditingDates = false
+    @State private var isEditingAlerts = false
+    @State private var isEditingSchedule = false
     @State private var addingDateFor: Convocatoria?
     @State private var gradeTarget: GradeTarget?
     @State private var simulation: Library?
@@ -154,7 +156,9 @@ struct SubjectDetailView: View {
                     Button("Editar", systemImage: "slider.horizontal.3") { isEditing = true }
                     if !(library.record(id: recordID)?.isSingleGrade ?? false) {
                         Button("Fechas", systemImage: "calendar") { isEditingDates = true }
+                        Button("Alertas", systemImage: record.mutesAlerts ? "bell.slash" : "bell.badge") { isEditingAlerts = true }
                     }
+                    Button("Horario", systemImage: "clock") { isEditingSchedule = true }
                     // "Por definir" has no grade to simulate.
                     if !record.isUndecided {
                         Button("Simulador", systemImage: "flask") {
@@ -250,6 +254,14 @@ struct SubjectDetailView: View {
         #endif
         .sheet(isPresented: $isEditingDates) {
             DatesSheet(recordID: recordID)
+                .macSheetSize()
+        }
+        .sheet(isPresented: $isEditingSchedule) {
+            SubjectScheduleView(recordID: recordID)
+                .macSheetSize()
+        }
+        .sheet(isPresented: $isEditingAlerts) {
+            SubjectAlertsView(recordID: recordID)
                 .macSheetSize()
         }
         .sheet(item: $addingDateFor) { session in
@@ -980,10 +992,17 @@ private struct DatesSheet: View {
 
     @Environment(Library.self) private var library
     @Environment(\.dismiss) private var dismiss
+    /// The date whose alarm was tapped: its alerts open on top.
+    @State private var alertKey: String?
 
     var body: some View {
         NavigationStack {
             if let record = library.record(id: recordID) {
+                let dates = record.alertableDates
+                let alarm = { (key: String) -> DateToggleRow.Alarm? in
+                    guard let item = dates.first(where: { $0.key == key }) else { return nil }
+                    return DateToggleRow.Alarm(isActive: AlertSummary(record: record, item: item).isActive) { alertKey = key }
+                }
                 Form {
                     let exam = record.subject.root.examTitle
                     Section(exam ?? "Examen") {
@@ -994,7 +1013,7 @@ private struct DatesSheet: View {
                             ), end: Binding(
                                 get: { record.examEndDate(for: session) },
                                 set: { library.setExamEndDate($0, for: session, in: recordID) }
-                            ), defaultLength: 2 * 3_600)
+                            ), defaultLength: 2 * 3_600, alarm: alarm(SubjectRecord.alertKey(for: session)))
                         }
                     }
                     let leaves = record.subject.root.allLeafNames().filter { 
@@ -1011,13 +1030,16 @@ private struct DatesSheet: View {
                                 ), end: Binding(
                                     get: { grade?.endDate },
                                     set: { library.setGradeEndDate($0, forLeaf: name, in: recordID) }
-                                ), defaultLength: grade?.kind == .work ? 0 : 3_600)
+                                ), defaultLength: grade?.kind == .work ? 0 : 3_600, alarm: grade.flatMap { alarm(SubjectRecord.alertKey(for: $0)) })
                             }
                         }
                     }
                 }
                 .navigationTitle("Fechas")
                 .navigationBarTitleDisplayMode(.inline)
+                .navigationDestination(item: $alertKey) { key in
+                    DateAlertEditor(recordID: recordID, key: key)
+                }
                 .toolbar {
                     ToolbarItem(placement: .cancellationAction) {
                         Button(role: .close) { dismiss() }
@@ -1029,6 +1051,13 @@ private struct DatesSheet: View {
 }
 
 private struct DateToggleRow: View {
+    /// The alarm at the right of the date, under the toggle: opens the date's alerts.
+    struct Alarm {
+        /// Something will go off: a filled alarm in the app's colour, else an outline in grey.
+        let isActive: Bool
+        let open: () -> Void
+    }
+
     let title: String
     let defaultHour: Int
     @Binding var date: Date?
@@ -1036,16 +1065,36 @@ private struct DateToggleRow: View {
     var end: Binding<Date?>?
     /// How long it lasts when the end is first added (an exam, two hours).
     var defaultLength: TimeInterval = 3_600
+    var alarm: Alarm?
 
     var body: some View {
         VStack(alignment: .leading) {
             Toggle(title, isOn: Binding(
                 get: { date != nil },
-                set: { date = $0 ? Calendar.current.date(bySettingHour: defaultHour, minute: defaultHour == 23 ? 59 : 0, second: 0, of: .now) : nil }
+                set: { isOn in
+                    date = isOn ? Calendar.current.date(bySettingHour: defaultHour, minute: defaultHour == 23 ? 59 : 0, second: 0, of: .now) : nil
+                    // The first date is a good moment to ask: it's what the alerts are for.
+                    if isOn { Task { await AlertScheduler.shared.requestAuthorizationIfNeeded() } }
+                }
             ))
             if let date = Binding(unwrapping: $date) {
-                DatePicker("Fecha", selection: date, displayedComponents: [.date, .hourAndMinute])
-                    .labelsHidden()
+                HStack {
+                    DatePicker("Fecha", selection: date, displayedComponents: [.date, .hourAndMinute])
+                        .labelsHidden()
+                    Spacer(minLength: 8)
+                    if let alarm {
+                        Button(action: alarm.open) {
+                            Image(systemName: alarm.isActive ? "alarm.fill" : "alarm")
+                                .font(.title3)
+                                .foregroundStyle(alarm.isActive ? AnyShapeStyle(.tint) : AnyShapeStyle(.secondary))
+                                .frame(width: 44, height: 36)
+                                .contentShape(.rect)
+                        }
+                        .buttonStyle(.borderless)
+                        .accessibilityLabel("Alertas de \(title)")
+                        .accessibilityValue(alarm.isActive ? "Activadas" : "Sin avisos")
+                    }
+                }
                 if let end {
                     endRow(end, start: date.wrappedValue)
                 }

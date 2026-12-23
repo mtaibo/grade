@@ -5,6 +5,7 @@ struct GradeApp: App {
     @State private var library: Library
     @State private var cloud: CloudSync
     @State private var ai: AIConnection
+    @State private var calendarFeed: CalendarFeed
     #if os(iOS)
     /// Lives from launch, not from the first screen: the watch can wake the app in the background.
     private let watchLink: WatchLink
@@ -35,9 +36,11 @@ struct GradeApp: App {
         let library = Library()
         let cloud = CloudSync(library: library)
         let ai = AIConnection(library: library)
+        let calendarFeed = CalendarFeed(library: library)
         #if os(iOS)
         DailyRefresh.checkAIChanges = { await ai.checkForChanges() }
         #endif
+        calendarFeed.appColorHex = { AccentChoice.storedHex() }
         #if os(iOS)
         let watchLink = WatchLink(library: library)
         self.watchLink = watchLink
@@ -46,13 +49,23 @@ struct GradeApp: App {
             if !fromCloud { cloud.noteLocalChange() }
             // From iCloud too: any device that has the change can bring the AI's copy up to date.
             ai.noteChange()
+            calendarFeed.noteChange()
+            AlertScheduler.shared.noteChange()
             #if os(iOS)
             watchLink.noteChange()
+            WidgetPublisher.shared.noteChange()
+            CalendarSync.shared.noteChange()
             #endif
         }
+        AlertScheduler.shared.library = library
+        #if os(iOS)
+        WidgetPublisher.shared.library = library
+        CalendarSync.shared.library = library
+        #endif
         _library = State(initialValue: library)
         _cloud = State(initialValue: cloud)
         _ai = State(initialValue: ai)
+        _calendarFeed = State(initialValue: calendarFeed)
         GradeTips.configure()
         // Decided before the first frame, so a fresh install opens straight on the welcome instead
         // of showing the home screen with the welcome sliding up over it.
@@ -110,6 +123,11 @@ struct GradeApp: App {
             }
         }
         .animation(.smooth(duration: 0.4), value: isOnboarding)
+        // From a widget (grade://…) or a notification.
+        .onOpenURL { AppRouter.shared.handle($0) }
+        .onChange(of: AppRouter.shared.tabRequest) { _, request in
+            if let request, !isOnboarding { selectedTab = request.tab }
+        }
         .modifier(AppAccent())
         .modifier(BackupImportHost(center: backupCenter, library: library))
         .environment(library)
@@ -119,6 +137,7 @@ struct GradeApp: App {
         #endif
         .environment(cloud)
         .environment(ai)
+        .environment(calendarFeed)
         // iCloud announces changes with a push, which can come late or not at all: while the app is
         // on screen it also asks, so what's done on another device shows up on its own. On screen
         // includes not being in front: a Mac window behind another one is still being looked at.
@@ -146,6 +165,14 @@ struct GradeApp: App {
                 Task { await cloud.refreshOnOpening() }
                 ai.publishIfStale()
                 Task { await ai.checkForChanges() }
+                calendarFeed.publishIfStale()
+                calendarFeed.refreshAppleSubscriptions()
+                // Dates go by and settings change outside the app: both worked out again.
+                AlertScheduler.shared.noteChange()
+                #if os(iOS)
+                WidgetPublisher.shared.noteChange()
+                CalendarSync.shared.noteChange()
+                #endif
             case .background:
                 cloud.syncBeforeSuspension()
                 #if os(iOS)
@@ -187,6 +214,9 @@ struct GradeApp: App {
             Tab("Calendario", systemImage: "calendar", value: .calendar) {
                 CalendarView(isCurrentTab: selectedTab == .calendar)
             }
+            Tab("Horario", systemImage: "clock", value: .schedule) {
+                ScheduleView(isCurrentTab: selectedTab == .schedule)
+            }
             Tab("Asignaturas", systemImage: "books.vertical", value: .subjects) {
                 HomeView(isCurrentTab: selectedTab == .subjects)
                     // Its tips are kept in a group made once: a new one asks for them again.
@@ -214,5 +244,5 @@ struct GradeApp: App {
 }
 
 enum AppTab: Hashable {
-    case calendar, subjects, account
+    case calendar, schedule, subjects, account
 }

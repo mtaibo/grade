@@ -69,6 +69,41 @@ targets:
       - package: grade
         product: Engine
       - target: Grade-Watch
+      - target: Grade-Widget
+
+  # The home and lock screen widgets. They read what the app leaves in the app group
+  # (`WidgetSnapshot`), never the library itself.
+  Grade-Widget:
+    type: app-extension
+    platform: iOS
+    sources:
+      - path: Widget
+        excludes:
+          - Info.plist
+          - Grade-Widget.entitlements
+      - path: Sources/Model
+      - path: Sources/Shared
+    configFiles:
+      Debug: Config/Shared.xcconfig
+      Release: Config/Shared.xcconfig
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.migueltaibo.grade.widgets
+        INFOPLIST_FILE: Widget/Info.plist
+        GENERATE_INFOPLIST_FILE: NO
+        CODE_SIGN_ENTITLEMENTS: Widget/Grade-Widget.entitlements
+        SDKROOT: iphoneos
+        SUPPORTED_PLATFORMS: "iphoneos iphonesimulator"
+        TARGETED_DEVICE_FAMILY: "1"
+        PRODUCT_NAME: "$(TARGET_NAME)"
+        CODE_SIGN_STYLE: Automatic
+        SKIP_INSTALL: YES
+      configs:
+        Debug:
+          ONLY_ACTIVE_ARCH: YES
+    dependencies:
+      - package: grade
+        product: Engine
 
   # Same bundle id as the iPhone's, so both share a universal purchase and the iCloud container.
   Grade-macOS:

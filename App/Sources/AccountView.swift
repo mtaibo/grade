@@ -8,6 +8,7 @@ struct AccountView: View {
     /// Whether Cuenta is the tab on screen: its tip waits for the user to come back to it.
     let isCurrentTab: Bool
     @Environment(Library.self) private var library
+    @Environment(CalendarFeed.self) private var calendarFeed
     @AppStorage(GradeTips.shownKey) private var tipsShown = true
     /// Tips just turned back on from here: this screen's own waits until Cuenta is opened again,
     /// instead of popping up under the finger that asked for them.
@@ -26,6 +27,34 @@ struct AccountView: View {
         let short = info?["CFBundleShortVersionString"] as? String ?? "?"
         let build = info?["CFBundleVersion"] as? String ?? "?"
         return "\(short) (\(build))"
+    }
+
+    private var alertsDetail: String {
+        let scheduler = AlertScheduler.shared
+        if !scheduler.preferences.isEnabled { return "Desactivadas" }
+        if scheduler.status == .denied { return "Desactivadas en Ajustes" }
+        return "Antes de cada fecha"
+    }
+
+    private var calendarDetail: String {
+        let count = calendarFeed.calendars.count
+        let subscribed = calendarFeed.calendars.filter {
+            if case .subscribedApple = calendarFeed.subscriptionState(of: $0) { return true }
+            return false
+        }.count
+        #if os(iOS)
+        let direct = CalendarSync.shared.isEnabled
+        if count == 0 && direct { return "Sincronización directa activada" }
+        #endif
+        if count == 0 { return "Tus fechas en Calendario, Google u Outlook" }
+        let base = count == 1
+            ? (subscribed == 1 ? "1 calendario · suscrito" : "1 calendario · sin suscribir")
+            : "\(count) calendarios · \(subscribed) suscritos"
+        #if os(iOS)
+        return direct ? "\(base) · directa activa" : base
+        #else
+        return base
+        #endif
     }
 
     var body: some View {
@@ -106,6 +135,27 @@ struct AccountView: View {
                     Text(library.hasStudy
                          ? "Tu media por año, por \(library.degree.termName.isEmpty ? "periodo" : library.degree.termName.lowercased()) y la de todo el estudio, y la de tus estudios anteriores."
                          : "El expediente de tus estudios anteriores.")
+                }
+
+                Section {
+                    NavigationLink {
+                        AlertsSettingsView()
+                    } label: {
+                        AccountRow(title: "Notificaciones", detail: alertsDetail, symbol: "bell.badge")
+                    }
+                    NavigationLink {
+                        CalendarSubscriptionView()
+                    } label: {
+                        AccountRow(
+                            title: "Calendario",
+                            detail: calendarDetail,
+                            symbol: "calendar.badge.plus"
+                        )
+                    }
+                } header: {
+                    Text("Alertas")
+                } footer: {
+                    Text("Cuándo avisarte de tus exámenes, controles y entregas, y llevarlos a tu calendario.")
                 }
 
                 Section("Datos") {
