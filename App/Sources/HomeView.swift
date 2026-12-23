@@ -333,15 +333,6 @@ struct HomeView: View {
                     }
                 }
             }
-            // A notification or a widget asked for a subject.
-            .navigationDestination(isPresented: Binding(
-                get: { AppRouter.shared.subjectToOpen.flatMap(library.record(id:)) != nil },
-                set: { if !$0 { AppRouter.shared.subjectToOpen = nil } }
-            )) {
-                if let id = AppRouter.shared.subjectToOpen {
-                    SubjectDetailView(recordID: id)
-                }
-            }
             .sheet(isPresented: $isCreatingStudy, onDismiss: finishCreatingStudy) {
                 NewStudySheet()
                     .macSheetSize()

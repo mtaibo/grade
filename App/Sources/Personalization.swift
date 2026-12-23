@@ -686,17 +686,3 @@ private struct ColorDots: View {
     }
 }
 #endif
-
-extension AccentChoice {
-    /// The app's colour as "#RRGGBB" (light appearance), for what's drawn outside the app: the
-    /// subscribable calendar's colour.
-    static func storedHex(_ defaults: UserDefaults = .standard) -> String {
-        let color = (AccentChoice(rawValue: defaults.string(forKey: storageKey) ?? "") ?? .blue)
-            .color(custom: defaults.string(forKey: customAccentKey) ?? "")
-        var environment = EnvironmentValues()
-        environment.colorScheme = .light
-        let resolved = color.resolve(in: environment)
-        let byte = { (value: Float) in Int((min(max(value, 0), 1) * 255).rounded()) }
-        return String(format: "#%02X%02X%02X", byte(resolved.red), byte(resolved.green), byte(resolved.blue))
-    }
-}

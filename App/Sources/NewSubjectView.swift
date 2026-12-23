@@ -29,9 +29,6 @@ struct NewSubjectView: View {
     /// Position within the year (1 or 2); `nil` means the subject lasts the whole year.
     @State private var relativeTerm: Int?
     @FocusState private var nameFocused: Bool
-    /// Its classes, if given now: they join the timetable once it's saved.
-    @State private var slots: [ScheduledClass] = []
-    @State private var detent = PresentationDetent.medium
 
     init(placement: SubjectPlacement, degree: DegreeSettings, onSaved: @escaping (Period, SubjectRecord.ID) -> Void = { _, _ in }) {
         self.placement = placement
@@ -93,24 +90,6 @@ struct NewSubjectView: View {
                 } footer: {
                     Text("Si la asignatura dura todo el año, elige «Todo el año»: aparecerá en todos sus periodos.")
                 }
-
-                if isCreating {
-                    Section {
-                        NavigationLink {
-                            DraftScheduleView(slots: $slots)
-                                .onAppear { detent = .large }
-                        } label: {
-                            LabeledContent {
-                                Text(slots.isEmpty ? "Opcional" : ClassType.group(slots).map(\.title).joined(separator: ", "))
-                                    .lineLimit(1)
-                            } label: {
-                                Label("Horario", systemImage: "clock")
-                            }
-                        }
-                    } footer: {
-                        Text("Sus clases de cada semana. También puedes ponerlas luego desde la asignatura.")
-                    }
-                }
             }
             // Everything fits at this height: with the keyboard down, a drag on the form moves the
             // sheet itself (as from its title) instead of scrolling the rows up inside it.
@@ -132,7 +111,7 @@ struct NewSubjectView: View {
                 nameFocused = isCreating
             }
         }
-        .presentationDetents([.medium, .large], selection: $detent)
+        .presentationDetents([.medium])
         // A half-height sheet is glass by default; this gives it the same solid grouped background
         // as the full-height editor sheets.
         .presentationBackground(Color(.systemGroupedBackground))
@@ -155,7 +134,6 @@ struct NewSubjectView: View {
                 year: year,
                 term: term
             )
-            library.addClasses(slots, to: id, name: name.trimmingCharacters(in: .whitespaces))
         case .move(let moved, _, _):
             id = moved
             library.move(moved, toYear: year, term: term)

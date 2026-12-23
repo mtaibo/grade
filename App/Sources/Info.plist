@@ -7,23 +7,10 @@
 		<string>com.migueltaibo.grade.sync</string>
 		<string>com.migueltaibo.grade.refresh</string>
 	</array>
-	<key>NSCalendarsFullAccessUsageDescription</key>
-	<string>Grade añade tus exámenes, controles y entregas al calendario que elijas y los mantiene al día cuando los cambias.</string>
 	<key>UIBackgroundModes</key>
 	<array>
 		<string>fetch</string>
 		<string>remote-notification</string>
-	</array>
-	<key>CFBundleURLTypes</key>
-	<array>
-		<dict>
-			<key>CFBundleURLName</key>
-			<string>com.migueltaibo.grade</string>
-			<key>CFBundleURLSchemes</key>
-			<array>
-				<string>grade</string>
-			</array>
-		</dict>
 	</array>
 	<key>CFBundleDevelopmentRegion</key>
 	<string>es</string>
