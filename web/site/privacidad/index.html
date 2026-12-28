@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Privacidad · Grade</title>
-  <meta name="description" content="Qué hace Grade con tus datos: se quedan en tus dispositivos y en tu iCloud privado.">
+  <meta name="description" content="Qué hace Grade con tus datos: se quedan en tus dispositivos y en tu iCloud privado, salvo que conectes una IA.">
   <link rel="icon" href="/favicon.png" type="image/png">
   <link rel="apple-touch-icon" href="/apple-touch-icon.png">
   <link rel="stylesheet" href="/style.css">
@@ -14,7 +14,7 @@
     <a class="brand" href="/"><img src="/icon.png" alt="" width="32" height="32">Grade</a>
 
     <h1>Privacidad</h1>
-    <p class="updated">Actualizada el 13 de diciembre de 2026</p>
+    <p class="updated">Actualizada el 28 de diciembre de 2026</p>
     <p class="lede">Grade no recoge ningún dato tuyo. Lo que apuntas se queda en tus dispositivos y en tu iCloud privado, salvo que tú actives «Conectar con IA».</p>
 
     <h2>Lo que guarda la app</h2>
@@ -28,9 +28,12 @@
     <p>La app del reloj recibe tu estudio actual directamente de tu iPhone y le envía las notas que pongas. No pasa por ningún servidor de Grade.</p>
 
     <h2>Conectar con IA</h2>
-    <p>Es opcional y está desactivado hasta que lo actives en Cuenta → Datos → Conectar con IA. Al activarlo, la app guarda en el servidor de Grade (<code>mcp.grade.migueltaibo.com</code>, alojado en Cloudflare) una copia de solo lectura de tu estudio actual y de los archivados: asignaturas, cómo se evalúan, tus notas, lo que te falta para aprobar, tus fechas y tu expediente. No incluye las guías docentes en PDF. La copia se actualiza sola cuando cambias algo.</p>
-    <p>Esa copia solo la puede leer una IA que tú vincules con un código de un solo uso que genera la app (o con un token personal que creas tú). La IA puede leerla, no cambiarla. Lo que hagas después con la IA (Claude, ChatGPT…) se rige por las condiciones de ese servicio.</p>
-    <p>Los tokens y códigos se guardan cifrados (solo su huella). Puedes desconectar cada IA desde la misma pantalla, y al desactivar «Conectar con IA» se borran al momento la copia y todas las conexiones. La clave de la conexión se guarda en tu llavero de iCloud para que tus otros dispositivos la usen.</p>
+    <p>Es opcional y está desactivado hasta que lo actives, en Cuenta → Datos → Conectar con IA o al aprobar la conexión de una IA. Al activarlo, la app guarda en el servidor de Grade (<code>mcp.grade.migueltaibo.com</code>, alojado en Cloudflare) una copia de tu estudio actual y de los archivados: asignaturas, cómo se evalúan, tus notas y anotaciones, lo que te falta para aprobar, tus fechas y tu expediente. No incluye las guías docentes en PDF. La copia se actualiza sola cuando cambias algo.</p>
+    <p>Solo la leen las IAs que conectes tú, aprobándolas en Grade, con un código de un solo uso o con un token personal que creas en la app. Lo que una IA lea lo trata su servicio (Claude, ChatGPT…) según sus propias condiciones.</p>
+    <p><strong>Cambios.</strong> En cada conexión eliges si la IA solo puede leer o también pedir cambios, como apuntar una nota o una fecha. Lo que pide espera en el servidor hasta que Grade se abre y lo aplica. Cada cambio aparece en Cuenta → Datos → Conectar con IA → Cambios, donde puedes deshacerlo.</p>
+    <p><strong>Cuánto se guarda.</strong> La copia y las conexiones, hasta que desactives «Conectar con IA» o uses «Borrar todos los datos»: entonces se borran del servidor, junto con los cambios pedidos. Si en ese momento no tienes conexión, se borran cuando vuelvas a abrir Grade con internet. De los cambios ya aplicados el servidor guarda solo los últimos. Una solicitud de conexión deja de valer a los 10 minutos, y un código, a los 5. Cloudflare puede conservar hasta 30 días copias de recuperación de la base de datos.</p>
+    <p>Borrar la app no borra la copia del servidor: desactiva antes «Conectar con IA».</p>
+    <p>De los tokens y códigos el servidor guarda solo su huella, no el valor. Para frenar abusos apunta también la dirección IP de quien crea una conexión, y la borra pasado un día, cuando llega la siguiente. La clave de la conexión se guarda en tu llavero de iCloud para que tus otros dispositivos la usen.</p>
 
     <h2>Copias de seguridad</h2>
     <p>Una copia es un archivo <code>.grade</code> que creas tú y guardas o compartes donde elijas (Archivos, iCloud Drive, AirDrop…). Lo que pase con él a partir de ahí depende del servicio que uses. Grade no lo envía a ningún sitio.</p>
@@ -38,7 +41,7 @@
     <h2>Lo que no hace</h2>
     <ul class="plain">
       <li>No usa analítica, publicidad ni rastreo.</li>
-      <li>No comparte nada con terceros. Con «Conectar con IA» solo llega a la IA que tú vincules.</li>
+      <li>No comparte nada con terceros. Con «Conectar con IA» tus datos solo llegan a las IAs que tú conectes.</li>
       <li>No pide acceso a tu ubicación, contactos, fotos ni a nada más del iPhone. Solo abre los archivos que eliges tú.</li>
     </ul>
 
