@@ -20,7 +20,7 @@ h2 + p, h3 + p { margin-top: .8rem; }
 .beat p { color: var(--muted); font-size: 1.2rem; line-height: 1.45; margin: .8rem 0 0; max-width: 34rem; }
 .beat .say { color: var(--paper); font: 700 clamp(1.7rem, 2.8vw, 2.7rem)/1.14 var(--rounded); letter-spacing: -.015em; }
 .beat a { display: inline-block; margin-top: 1rem; }
-.store { display: inline-block; margin-top: 1.5rem; padding: .7rem 1.2rem; border-radius: 1.5rem; background: var(--paper); color: var(--ink); font-weight: 600; font-size: 1rem; }
+.beat .store { display: inline-block; margin-top: 1.5rem; padding: .7rem 1.2rem; border-radius: 1.5rem; background: var(--paper); color: var(--ink); font-weight: 600; font-size: 1rem; text-decoration: none; }
 .slider { margin-top: 1.1rem; max-width: 26rem; }
 .slider label { display: flex; justify-content: space-between; font-size: 1rem; color: var(--paper); }
 .slider output { font-weight: 700; font-variant-numeric: tabular-nums; }
@@ -68,7 +68,7 @@ main { padding-top: 4rem; }
   .answer .grade { font-size: 2.6rem; }
   .answer p { font-size: .9rem; }
   .slider { margin-top: .5rem; }
-  .store { margin-top: .9rem; }
+  .beat .store { margin-top: .9rem; }
 }
 @media (prefers-reduced-motion: reduce) { #mark path { animation: none; } }
 
