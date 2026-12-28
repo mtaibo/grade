@@ -9,11 +9,11 @@
   <text x="632" y="61" fill="#8b949e" font-family="ui-monospace, 'SFMono-Regular', Menlo, Consolas, monospace" font-size="10.5">Swift Package</text>
   <line x1="24" y1="76" x2="816" y2="76" stroke="#1d2027" stroke-width="1" />
   <text x="24" y="101" fill="#6895fa" font-family="ui-monospace, 'SFMono-Regular', Menlo, Consolas, monospace" font-size="11.5" font-weight="600">App/</text>
-  <text x="176" y="101" fill="#9ea3ae" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Inter', 'Helvetica Neue', Arial, sans-serif" font-size="12.5">iPhone, Mac (sidebar + menu bar), Watch and widgets</text>
+  <text x="176" y="101" fill="#9ea3ae" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Inter', 'Helvetica Neue', Arial, sans-serif" font-size="12.5">iPhone, Mac (sidebar + menu bar) and Apple Watch</text>
   <text x="632" y="101" fill="#8b949e" font-family="ui-monospace, 'SFMono-Regular', Menlo, Consolas, monospace" font-size="10.5">SwiftUI · CloudKit</text>
   <line x1="24" y1="116" x2="816" y2="116" stroke="#1d2027" stroke-width="1" />
   <text x="24" y="141" fill="#6895fa" font-family="ui-monospace, 'SFMono-Regular', Menlo, Consolas, monospace" font-size="11.5" font-weight="600">mcp/</text>
-  <text x="176" y="141" fill="#9ea3ae" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Inter', 'Helvetica Neue', Arial, sans-serif" font-size="12.5">Opt-in OAuth 2.1 MCP server and webcal calendar Worker</text>
+  <text x="176" y="141" fill="#9ea3ae" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Inter', 'Helvetica Neue', Arial, sans-serif" font-size="12.5">Opt-in OAuth 2.1 MCP server for Claude, ChatGPT and others</text>
   <text x="632" y="141" fill="#8b949e" font-family="ui-monospace, 'SFMono-Regular', Menlo, Consolas, monospace" font-size="10.5">TypeScript · Workers · D1</text>
   <line x1="24" y1="156" x2="816" y2="156" stroke="#1d2027" stroke-width="1" />
   <text x="24" y="181" fill="#6895fa" font-family="ui-monospace, 'SFMono-Regular', Menlo, Consolas, monospace" font-size="11.5" font-weight="600">web/</text>
@@ -21,6 +21,6 @@
   <text x="632" y="181" fill="#8b949e" font-family="ui-monospace, 'SFMono-Regular', Menlo, Consolas, monospace" font-size="10.5">HTML · CSS · Cloudflare</text>
   <line x1="24" y1="196" x2="816" y2="196" stroke="#1d2027" stroke-width="1" />
   <text x="24" y="221" fill="#6895fa" font-family="ui-monospace, 'SFMono-Regular', Menlo, Consolas, monospace" font-size="11.5" font-weight="600">Tests/</text>
-  <text x="176" y="221" fill="#9ea3ae" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Inter', 'Helvetica Neue', Arial, sans-serif" font-size="12.5">186+ engine/model Swift Testing cases + Worker tests</text>
-  <text x="632" y="221" fill="#8b949e" font-family="ui-monospace, 'SFMono-Regular', Menlo, Consolas, monospace" font-size="10.5">Swift Testing · Vitest</text>
+  <text x="176" y="221" fill="#9ea3ae" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Inter', 'Helvetica Neue', Arial, sans-serif" font-size="12.5">140+ engine/model Swift Testing cases + Worker tests</text>
+  <text x="632" y="221" fill="#8b949e" font-family="ui-monospace, 'SFMono-Regular', Menlo, Consolas, monospace" font-size="10.5">Swift Testing · node:test</text>
 </svg>
