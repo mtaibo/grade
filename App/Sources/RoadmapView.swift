@@ -19,9 +19,6 @@ struct RoadmapSection: Identifiable {
             "Widgets",
             "Notificaciones y alertas para tareas o exámenes",
         ])),
-        RoadmapSection(title: "Asistente de IA", content: .text(
-            "Pásale la guía docente y configurará la asignatura por ti. También podrás contarle las reglas («si saco menos de un 4 en tal parte, la otra no hace media») y hará los cambios sin que entres al editor."
-        )),
         RoadmapSection(title: "Plantillas de la comunidad", content: .text(
             "Publica la configuración de tus asignaturas para que tus compañeros la descarguen como plantilla y la editen. Para compartirlas habrá cuentas de usuario."
         )),

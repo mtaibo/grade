@@ -76,6 +76,8 @@ final class AIConnection {
     private let library: Library
     private var publishTask: Task<Void, Never>?
     private var lastPublishedData: Data?
+    /// `error` came from `loadTokens`, which clears it once it gets through.
+    private var isTokensError = false
 
     init(library: Library) {
         self.library = library
@@ -249,11 +251,16 @@ final class AIConnection {
             let list: List = try await request("GET", "/api/tokens")
             if tokens != list.tokens { tokens = list.tokens }
             hasLoadedTokens = true
+            if isTokensError {
+                error = nil
+                isTokensError = false
+            }
             try await moveOldSwitch()
         } catch is CancellationError {
         } catch let error as URLError where error.code == .cancelled {
         } catch {
             self.error = Self.describe(error)
+            isTokensError = true
         }
     }
 
@@ -320,7 +327,7 @@ final class AIConnection {
         try? await GradeServer.send("POST", "/api/links/\(link.id)", body: try? JSONEncoder().encode(Answer()))
     }
 
-    func createToken(name: String, canWrite: Bool = true) async -> NewToken? {
+    func createToken(name: String, canWrite: Bool = false) async -> NewToken? {
         var result: NewToken?
         await run {
             struct Body: Encodable { let name: String; let canWrite: Bool }
@@ -346,6 +353,7 @@ final class AIConnection {
 
     private func run(_ work: () async throws -> Void) async {
         isWorking = true
+        isTokensError = false
         defer { isWorking = false }
         do {
             try await work()

@@ -126,6 +126,7 @@ struct AILinkView: View {
                 VStack(spacing: 6) {
                     Text("Al conectarla se activa Conectar con IA. \(AIConsent.text)")
                     Link("Política de privacidad", destination: AccountView.privacyPolicy)
+                        .foregroundStyle(.tint)
                 }
                 .font(.footnote)
                 .foregroundStyle(.secondary)

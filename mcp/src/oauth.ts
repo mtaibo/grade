@@ -734,7 +734,7 @@ function renderAuthorizePage(
       ${onPhone ? "<p>Abre Grade y toca este número:</p>" : ""}
       <p class="number">${link.number}</p>
       ${onPhone ? `<a class="button" href="${url}">Abrir Grade</a>` : ""}
-      ${onMac ? `<a class="plain" href="${url}">Abrir Grade en este Mac</a>` : ""}
+      ${onMac ? `<a class="plain" href="${url}">Abrir Grade aquí</a>` : ""}
       <p class="status" id="status" role="status">Esperando tu respuesta en Grade…</p>
     </section>
     <a class="button" id="again" href="${escapeHtml(again)}" hidden>Volver a empezar</a>`;

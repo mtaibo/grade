@@ -753,18 +753,25 @@ describe("grade-mcp worker", () => {
 
     // The app collects them with the channel's token, oldest first, ids already resolved.
     assert.equal((await req(env, "/api/operations")).status, 401);
-    const pending = await (await req(env, "/api/operations", { headers: auth })).json() as { operations: Array<{ id: string; tool: string; args: Record<string, unknown>; clientName: string }> };
+    const pending = await (await req(env, "/api/operations", { headers: auth })).json() as { operations: Array<{ id: string; tool: string; args: Record<string, unknown>; summary: string; clientName: string }> };
     assert.deepEqual(pending.operations.map((o) => o.tool), ["set_grade", "add_subject", "add_class"]);
     assert.equal(pending.operations[0].args.subjectID, subject.id);
     assert.equal(pending.operations[0].args.item, item);
     assert.equal(pending.operations[0].clientName, "Claude");
+    // What the user reads in Cambios: Spanish numbers and dates, and notes aren't grades.
+    assert.equal(pending.operations[0].summary, `${subject.name}: ${item} = 8,5/10`);
+    const previewed = async (name: string, args: Record<string, unknown>) =>
+      (JSON.parse((await call(name, { subject: subject.name, ...args })).content[0].text) as { change: string }).change;
+    assert.match(await previewed("set_date", { date: "2027-01-20T10:00" }), / el 20\/01\/2027 a las 10:00$/);
+    assert.match(await previewed("set_date", { date: "2027-01-20" }), / el 20\/01\/2027$/);
+    assert.match(await previewed("set_notes", { text: "x" }), /: cambiar las anotaciones$/);
     assert.equal(pending.operations[1].args.items instanceof Array, true);
     assert.equal(pending.operations[2].args.start, 540);
 
     // And reports back; the AI sees it.
     assert.equal((await req(env, `/api/operations/${id}`, { method: "POST", headers: auth, body: JSON.stringify({ status: "applied" }) })).status, 200);
     const after = await (await req(env, "/api/operations", { headers: auth })).json() as { operations: unknown[] };
-    assert.equal(after.operations.length, 2);
+    assert.equal(after.operations.length, 5);
     const changes = JSON.parse((await call("list_changes", {})).content[0].text) as { changes: Array<{ id: string; status: string }> };
     assert.equal(changes.changes.find((c) => c.id === id)?.status, "applied");
 

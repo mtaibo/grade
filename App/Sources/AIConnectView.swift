@@ -250,6 +250,9 @@ private struct AIPermissionView: View {
                         Text(error).foregroundStyle(.red)
                     }
                 }
+            } else if connection.hasLoadedTokens {
+                Text("Ya no está conectada.")
+                    .foregroundStyle(.secondary)
             }
         }
         .navigationTitle(connection.tokens.first { $0.id == tokenID }?.name ?? "")
@@ -292,17 +295,6 @@ private struct AIChangesView: View {
         .navigationBarTitleDisplayMode(.inline)
         .task { await connection.checkForChanges() }
         .refreshable { await connection.checkForChanges() }
-        .confirmationDialog(
-            "Has editado esta asignatura después",
-            isPresented: Binding(get: { conflict != nil }, set: { if !$0 { conflict = nil } }),
-            titleVisibility: .visible, presenting: conflict
-        ) { change in
-            Button("Deshacer de todos modos", role: .destructive) { undo(change) }
-        } message: { change in
-            Text(change.addedSubject
-                 ? "Se borrará la asignatura con todo lo que le has puesto desde entonces."
-                 : "Volverá a como estaba antes de este cambio, sin lo que has editado desde entonces.")
-        }
     }
 
     private static func title(_ day: Date) -> String {
@@ -331,6 +323,18 @@ private struct AIChangesView: View {
                 }
                 .buttonStyle(.borderless)
                 .accessibilityLabel("Deshacer: \(change.summary)")
+                // On the button, so it opens beside the change it's about.
+                .confirmationDialog(
+                    "Has editado esta asignatura después",
+                    isPresented: Binding(get: { conflict?.id == change.id }, set: { if !$0 { conflict = nil } }),
+                    titleVisibility: .visible
+                ) {
+                    Button("Deshacer de todos modos", role: .destructive) { undo(change) }
+                } message: {
+                    Text(change.addedSubject
+                         ? "Se borrará la asignatura con todo lo que le has puesto desde entonces."
+                         : "Volverá a como estaba antes de este cambio, sin lo que has editado desde entonces.")
+                }
             }
         }
     }
@@ -379,7 +383,7 @@ private struct AIAdvancedView: View {
                 Text("Tokens personales")
             } footer: {
                 Text(newToken == nil
-                     ? "Para programas que no saben iniciar sesión. Se envía como «Authorization: Bearer»."
+                     ? "Para programas que no saben iniciar sesión. Se envía como «Authorization: Bearer». Empiezan pudiendo solo leer: toca uno para cambiarlo."
                      : "Cópialo ahora: no se vuelve a mostrar. Quien lo tenga puede ver tus notas.")
             }
 

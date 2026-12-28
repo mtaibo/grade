@@ -35,7 +35,7 @@ export function linkURL(id: string): string {
 export function redirectHost(uri: string): string {
   const url = new URL(uri);
   if (url.protocol === "https:") return url.hostname;
-  if (url.protocol === "http:") return "este ordenador";
+  if (url.protocol === "http:") return "un programa de tu ordenador";
   return `la app «${url.protocol.slice(0, -1)}»`;
 }
 

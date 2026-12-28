@@ -138,8 +138,8 @@ export async function checkRateLimit(
     ? 0
     : Math.max(1, Math.ceil((windowStart + windowMs - nowMs) / 1000));
 
-  // Opportunistic cleanup of stale windows (> 24h old).
-  if (count === 1 && (nowMs & 15) === 0) {
+  // The keys carry IP addresses: windows over a day old go as soon as a new one opens.
+  if (count === 1) {
     await db
       .prepare("DELETE FROM rate_limits WHERE window_start < ?")
       .bind(nowMs - 24 * 60 * 60 * 1000)

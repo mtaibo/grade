@@ -478,7 +478,7 @@ function check(
         args: { subjectID: subject.id, item: item.name, value, outOf, sitting },
         summary: value === null
           ? `${subject.name}: borrar la nota de ${item.name}`
-          : `${subject.name}: ${item.name} = ${value}/${outOf}`,
+          : `${subject.name}: ${item.name} = ${numberES(value as number)}/${numberES(outOf)}`,
       };
     }
     case "set_date": {
@@ -504,13 +504,13 @@ function check(
         args: { subjectID: subject.id, item: item?.name ?? null, sitting, date, end },
         summary: date === null
           ? `${subject.name}: quitar la fecha de ${what}`
-          : `${subject.name}: ${what} el ${date.replace("T", " a las ")}`,
+          : `${subject.name}: ${what} el ${dateES(date)}`,
       };
     }
     case "set_notes": {
       const subject = findSubject(snapshot, args.subject);
       if (typeof args.text !== "string") throw new Error("'text' must be a string.");
-      return { args: { subjectID: subject.id, text: args.text.slice(0, 5000) }, summary: `${subject.name}: cambiar las notas` };
+      return { args: { subjectID: subject.id, text: args.text.slice(0, 5000) }, summary: `${subject.name}: cambiar las anotaciones` };
     }
     case "add_subject": {
       const name = typeof args.name === "string" ? args.name.trim().slice(0, MAX_SUBJECT_NAME_LENGTH) : "";
@@ -1006,6 +1006,18 @@ function resolveSchedule(snapshot: AISnapshot, query: unknown, allowEmpty: boole
     throw new Error("There are no schedules in Grade yet.");
   }
   return schedules.find((s) => s.id === snapshot.activeScheduleID) ?? schedules[0];
+}
+
+/** 8.5 as the user writes it: "8,5". */
+function numberES(value: number): string {
+  return String(value).replace(".", ",");
+}
+
+/** "2027-01-20T10:00" as the user reads it: "20/01/2027 a las 10:00". */
+function dateES(date: string): string {
+  const [day, time] = date.split("T");
+  const text = day.split("-").reverse().join("/");
+  return time ? `${text} a las ${time}` : text;
 }
 
 function error(message: string): McpToolResult {
