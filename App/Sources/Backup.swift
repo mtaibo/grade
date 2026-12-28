@@ -85,7 +85,7 @@ struct BackupImportHost: ViewModifier {
             .fileImporter(isPresented: $center.isPicking, allowedContentTypes: [.gradeBackup, .markBackup, .json]) { result in
                 if case .success(let url) = result { center.prepare(url: url) }
             }
-            .onOpenURL { center.prepare(url: $0) }
+            .onOpenURL { if $0.isFileURL { center.prepare(url: $0) } }
             .confirmationDialog(
                 "¿Importar esta copia?",
                 isPresented: Binding(get: { center.pending != nil }, set: { if !$0 { center.pending = nil } }),

@@ -5,6 +5,7 @@ import { describe, it } from "node:test";
 
 import { sha256Base64Url } from "../src/crypto.ts";
 import { handleRequest } from "../src/index.ts";
+import { isMetadataClientId, matchesRedirectUri } from "../src/oauth.ts";
 import type { AISnapshot, D1Database, D1PreparedStatement, Env } from "../src/types.ts";
 
 const SCHEMA_SQL = readFileSync(new URL("../schema.sql", import.meta.url), "utf8");
@@ -371,9 +372,9 @@ describe("grade-mcp worker", () => {
     assert.equal(getAuth.status, 200);
     const html = await getAuth.text();
     assert.match(html, /Claude/);
-    assert.match(html, /Permitir también proponer cambios/i);
+    assert.match(html, /claude\.ai/);
 
-    // 6. Grade generates an 8-char pairing code; user submits it with hyphen and opts into read+write.
+    // 6. Grade generates an 8-char pairing code; user submits it with hyphen (read+write unless the app says otherwise).
     const pairRes = await req(
       env,
       "/api/pair",
@@ -391,7 +392,6 @@ describe("grade-mcp worker", () => {
     form.set("code_challenge", challenge);
     form.set("state", "xyz");
     form.set("pairing_code", formattedCode);
-    form.set("allow_write", "1");
 
     const postAuth = await req(env, "/oauth/authorize", { method: "POST", body: form }, now);
     assert.equal(postAuth.status, 302);
@@ -996,7 +996,7 @@ describe("grade-mcp worker", () => {
     assert.equal(badRes.status, 400);
     assert.doesNotMatch(badRes.headers.get("Content-Security-Policy") ?? "", /form-action/i);
     const badHtml = await badRes.text();
-    assert.match(badHtml, /Código incorrecto o caducado/);
+    assert.match(badHtml, /no es correcto o ha caducado/);
   });
 
   it("serves Grade icons and root page metadata so MCP clients show Grade's logo", async () => {
@@ -1346,9 +1346,9 @@ describe("grade-mcp worker", () => {
     );
     assert.equal(badFormBody.status, 400);
 
-    // 3. Rate limiting on POST /oauth/authorize blocks brute force after 10 attempts per IP.
+    // 3. Rate limiting on POST /oauth/authorize blocks brute force after 60 attempts per IP.
     const challenge = await sha256Base64Url("rate-limit-pkce-verifier-123456");
-    for (let attempt = 0; attempt < 10; attempt++) {
+    for (let attempt = 0; attempt < 60; attempt++) {
       const f = new FormData();
       f.set("client_id", clientId);
       f.set("redirect_uri", "https://claude.ai/cb");
@@ -1376,8 +1376,8 @@ describe("grade-mcp worker", () => {
     assert.equal(rateLimited.status, 429);
     assert.ok(rateLimited.headers.get("Retry-After"));
 
-    // 4. Rate limiting on POST /api/channels (10/hour per IP).
-    for (let i = 0; i < 10; i++) {
+    // 4. Rate limiting on POST /api/channels (100/hour per IP).
+    for (let i = 0; i < 100; i++) {
       const ch = await req(
         env,
         "/api/channels",
@@ -1497,7 +1497,7 @@ describe("grade-mcp worker", () => {
       )
     ).json()) as { result: { isError?: boolean; content: Array<{ text: string }> } };
     assert.equal(blockedWrite.result.isError, true);
-    assert.match(blockedWrite.result.content[0].text, /read-only/i);
+    assert.match(blockedWrite.result.content[0].text, /can only read/i);
 
     // last_used_at is throttled: call 10s later does not update it; call 61s later does.
     const t10 = new Date(t0.getTime() + 10_000);
@@ -1748,5 +1748,246 @@ describe("grade-mcp worker", () => {
     assert.equal(secondAck.status, 200);
     const secondAckBody = (await secondAck.json()) as { status: string };
     assert.equal(secondAckBody.status, "applied");
+  });
+
+  const CALLBACK = "https://claude.ai/api/mcp/auth_callback";
+  const CLAUDE_ID = "https://claude.ai/oauth/mcp-client-metadata";
+  const json = (body: unknown, headers: Record<string, string> = {}): RequestInit => ({
+    method: "POST",
+    headers: { "Content-Type": "application/json", ...headers },
+    body: JSON.stringify(body),
+  });
+
+  /** Answers the client's description instead of the network; returns how often it was read. */
+  function stubMetadata(doc: unknown, status = 200): { calls: number; restore: () => void } {
+    const original = globalThis.fetch;
+    const stub = { calls: 0, restore: () => { globalThis.fetch = original; } };
+    globalThis.fetch = (async () => {
+      stub.calls++;
+      return new Response(JSON.stringify(doc), { status });
+    }) as typeof fetch;
+    return stub;
+  }
+
+  async function makeChannel(env: Env, now: Date, snapshot: AISnapshot = sampleSnapshot()) {
+    const { writeToken } = (await (await req(env, "/api/channels", { method: "POST" }, now)).json()) as { writeToken: string };
+    const auth = { Authorization: `Bearer ${writeToken}` };
+    await req(env, "/api/snapshot", { method: "PUT", headers: auth, body: JSON.stringify(snapshot) }, now);
+    return auth;
+  }
+
+  async function openPage(env: Env, now: Date, headers: Record<string, string> = {}, redirect = CALLBACK) {
+    const query = new URLSearchParams({
+      response_type: "code", client_id: CLAUDE_ID, redirect_uri: redirect, state: "s&1",
+      code_challenge: await sha256Base64Url("a-verifier-for-links"), code_challenge_method: "S256",
+    });
+    const res = await req(env, `/oauth/authorize?${query}`, { headers }, now);
+    const html = await res.text();
+    return {
+      status: res.status,
+      html,
+      id: /data-id="([^"]+)"/.exec(html)?.[1] ?? "",
+      secret: /data-secret="([^"]+)"/.exec(html)?.[1] ?? "",
+      number: Number(/class="number">(\d+)</.exec(html)?.[1]),
+    };
+  }
+
+  it("links an AI approved in the app, with the permission chosen there", async () => {
+    const env = createTestEnv();
+    const now = new Date("2026-12-23T10:00:00Z");
+    const auth = await makeChannel(env, now);
+    const metadata = stubMetadata({ client_id: CLAUDE_ID, client_name: "Claude", redirect_uris: [CALLBACK] });
+    try {
+      const page = await openPage(env, now, { "User-Agent": "Mozilla/5.0 (iPhone; CPU iPhone OS 27_0)" });
+      assert.equal(page.status, 200);
+      assert.ok(page.html.includes(`href="grade://link?id=${page.id}"`));
+      assert.doesNotMatch(page.html, /<svg/);
+      const poll = async () =>
+        (await (await req(env, "/oauth/link/status", json({ id: page.id, secret: page.secret }), now)).json()) as { status: string; redirect?: string };
+      assert.equal((await poll()).status, "pending");
+
+      const seen = (await (await req(env, `/api/links/${page.id}`, {}, now)).json()) as { clientName: string; destination: string; choices: number[] };
+      assert.equal(seen.clientName, "Claude");
+      assert.equal(seen.destination, "claude.ai");
+      assert.equal(new Set(seen.choices).size, 3);
+      assert.ok(seen.choices.includes(page.number));
+
+      // Only an app with a channel can answer, and only the page's own secret collects it.
+      const answer = json({ approve: true, number: page.number, canWrite: false });
+      assert.equal((await req(env, `/api/links/${page.id}`, answer, now)).status, 401);
+      assert.equal((await req(env, `/api/links/${page.id}`, json({ approve: true, number: page.number, canWrite: false }, auth), now)).status, 200);
+      const thief = (await (await req(env, "/oauth/link/status", json({ id: page.id, secret: "guess" }), now)).json()) as { status: string };
+      assert.equal(thief.status, "expired");
+
+      const done = await poll();
+      assert.equal(done.status, "approved");
+      const redirect = new URL(done.redirect!);
+      assert.equal(redirect.origin + redirect.pathname, CALLBACK);
+      assert.equal(redirect.searchParams.get("state"), "s&1");
+      assert.equal((await poll()).status, "expired");
+
+      const token = (await (await req(env, "/oauth/token", {
+        method: "POST",
+        body: new URLSearchParams({
+          grant_type: "authorization_code", code: redirect.searchParams.get("code")!, redirect_uri: CALLBACK,
+          client_id: CLAUDE_ID, code_verifier: "a-verifier-for-links",
+        }),
+      }, now)).json()) as { access_token: string; scope: string };
+      assert.equal(token.scope, "read");
+      assert.ok(token.access_token.startsWith("grt_"));
+
+      // The description is kept for a day, and read again after it.
+      await openPage(env, now);
+      assert.equal(metadata.calls, 1);
+      await openPage(env, new Date(now.getTime() + 25 * 3_600_000));
+      assert.equal(metadata.calls, 2);
+    } finally {
+      metadata.restore();
+    }
+  });
+
+  it("turns a link request down for a wrong number, a refusal or once it's old", async () => {
+    const env = createTestEnv();
+    const now = new Date("2026-12-23T10:00:00Z");
+    const auth = await makeChannel(env, now);
+    const metadata = stubMetadata({ client_id: CLAUDE_ID, client_name: "<b>Claude</b>", redirect_uris: [CALLBACK] });
+    try {
+      const status = async (page: { id: string; secret: string }, at = now) =>
+        ((await (await req(env, "/oauth/link/status", json({ id: page.id, secret: page.secret }), at)).json()) as { status: string }).status;
+
+      const wrong = await openPage(env, now);
+      assert.doesNotMatch(wrong.html, /<b>Claude/);
+      assert.match(wrong.html, /<svg class="qr"/);
+      assert.equal((await req(env, `/api/links/${wrong.id}`, json({ approve: true, number: wrong.number + 1, canWrite: true }, auth), now)).status, 409);
+      assert.equal(await status(wrong), "denied");
+      assert.equal((await req(env, `/api/links/${wrong.id}`, json({ approve: true, number: wrong.number, canWrite: true }, auth), now)).status, 404);
+
+      const refused = await openPage(env, now);
+      assert.equal((await req(env, `/api/links/${refused.id}`, json({ approve: false }, auth), now)).status, 200);
+      assert.equal(await status(refused), "denied");
+
+      const old = await openPage(env, now);
+      const later = new Date(now.getTime() + 11 * 60_000);
+      assert.equal((await req(env, `/api/links/${old.id}`, {}, later)).status, 404);
+      assert.equal(await status(old, later), "expired");
+    } finally {
+      metadata.restore();
+    }
+  });
+
+  it("accepts clients known by their description only when it says so", async () => {
+    const now = new Date("2026-12-23T10:00:00Z");
+    const open = async (doc: unknown, redirect: string, status = 200) => {
+      const metadata = stubMetadata(doc, status);
+      try {
+        return (await openPage(createTestEnv(), now, {}, redirect)).status;
+      } finally {
+        metadata.restore();
+      }
+    };
+    const local = { client_id: CLAUDE_ID, client_name: "Claude Code", redirect_uris: ["http://localhost/callback", "http://127.0.0.1/callback"] };
+    assert.equal(await open(local, "http://localhost:3118/callback"), 200);
+    assert.equal(await open(local, "http://127.0.0.1:5000/callback"), 200);
+    assert.equal(await open(local, "http://localhost:3118/other"), 400);
+    assert.equal(await open(local, "https://evil.example/callback"), 400);
+    assert.equal(await open({ ...local, client_id: "https://evil.example/x" }, "http://localhost/callback"), 400);
+    assert.equal(await open(local, "http://localhost/callback", 302), 400);
+    for (const id of ["https://127.0.0.1/x", "https://[::1]/x", "https://db.internal/x", "https://claude.ai", "http://claude.ai/x", "https://claude.ai:8443/x"]) {
+      assert.equal(isMetadataClientId(id), false, id);
+    }
+    // Only a port on this computer may differ.
+    assert.equal(matchesRedirectUri("https://claude.ai/cb", "https://claude.ai:444/cb"), false);
+  });
+
+  it("lets the app change a connection's permission, taking back what it had asked for", async () => {
+    const env = createTestEnv();
+    const now = new Date("2026-12-23T10:00:00Z");
+    const auth = await makeChannel(env, now);
+    const created = (await (await req(env, "/api/tokens", json({ name: "Claude" }, auth), now)).json()) as { id: string; token: string };
+    const bearer = { Authorization: `Bearer ${created.token}` };
+    const note = () => req(env, "/mcp", json({
+      jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "set_notes", arguments: { subject: "Estadística", text: "hi" } },
+    }, bearer), now).then((r) => r.json()) as Promise<{ result: { isError?: boolean } }>;
+    const waiting = async () =>
+      ((await (await req(env, "/api/operations", { headers: auth }, now)).json()) as { operations: unknown[] }).operations.length;
+    const patch = (canWrite: unknown) => req(env, `/api/tokens/${created.id}`, { ...json({ canWrite }, auth), method: "PATCH" }, now);
+
+    await note();
+    assert.equal(await waiting(), 1);
+    assert.equal((await patch(false)).status, 200);
+    assert.equal(await waiting(), 0);
+    assert.equal((await note()).result.isError, true);
+    assert.equal((await patch("yes")).status, 400);
+    assert.equal((await patch(true)).status, 200);
+    assert.ok(!(await note()).result.isError);
+    await req(env, `/api/tokens/${created.id}`, { method: "DELETE", headers: auth }, now);
+    assert.equal(await waiting(), 0);
+
+    // A code made for reading only gives a connection that only reads.
+    const { code } = (await (await req(env, "/api/pair", json({ canWrite: false }, auth), now)).json()) as { code: string };
+    const metadata = stubMetadata({ client_id: CLAUDE_ID, client_name: "Claude", redirect_uris: [CALLBACK] });
+    try {
+      const form = new FormData();
+      const verifier = "typed-code-verifier";
+      for (const [key, value] of Object.entries({
+        client_id: CLAUDE_ID, redirect_uri: CALLBACK, code_challenge: await sha256Base64Url(verifier), pairing_code: code,
+      })) form.set(key, value);
+      const res = await req(env, "/oauth/authorize", { method: "POST", body: form }, now);
+      const authCode = new URL(res.headers.get("Location")!).searchParams.get("code")!;
+      const token = (await (await req(env, "/oauth/token", {
+        method: "POST",
+        body: new URLSearchParams({ grant_type: "authorization_code", code: authCode, redirect_uri: CALLBACK, client_id: CLAUDE_ID, code_verifier: verifier }),
+      }, now)).json()) as { scope: string };
+      assert.equal(token.scope, "read");
+    } finally {
+      metadata.restore();
+    }
+  });
+
+  it("offers the timetable only to versions of Grade that have it, and titles every tool", async () => {
+    const now = new Date("2026-12-23T10:00:00Z");
+    const toolsFor = async (change: Partial<AISnapshot>) => {
+      const env = createTestEnv();
+      const auth = await makeChannel(env, now, { ...sampleSnapshot(), ...change });
+      const { token } = (await (await req(env, "/api/tokens", json({ name: "AI" }, auth), now)).json()) as { token: string };
+      const call = async (method: string, params = {}) =>
+        ((await (await req(env, "/mcp", json({ jsonrpc: "2.0", id: 1, method, params }, { Authorization: `Bearer ${token}` }), now)).json()) as { result: any }).result;
+      const { tools } = await call("tools/list");
+      for (const tool of tools) {
+        assert.ok(tool.title && tool.annotations.title === tool.title, tool.name);
+        assert.equal(typeof tool.annotations.readOnlyHint, "boolean");
+      }
+      return { names: tools.map((t: { name: string }) => t.name), instructions: (await call("initialize")).instructions as string, call };
+    };
+
+    const beta = await toolsFor({});
+    assert.ok(beta.names.includes("get_schedule") && beta.names.includes("edit_schedule"));
+
+    const release = await toolsFor({ schedules: [], editsSchedule: false });
+    assert.ok(!release.names.includes("get_schedule") && !release.names.includes("edit_schedule"));
+    assert.doesNotMatch(release.instructions, /schedule/);
+    const refused = await release.call("tools/call", { name: "add_class", arguments: { subject: "X", weekday: "lunes", start: "09:00", end: "10:00" } });
+    assert.equal(refused.isError, true);
+    assert.match(refused.content[0].text, /no class timetable/);
+  });
+
+  it("brings an existing database to the same tables as a new one", () => {
+    const read = (name: string) => readFileSync(new URL(`../${name}`, import.meta.url), "utf8");
+    const columns = (db: DatabaseSync) =>
+      Object.fromEntries(
+        ["pairing_codes", "operations", "oauth_clients", "link_requests"].map((table) => [
+          table,
+          (db.prepare(`SELECT name FROM pragma_table_info('${table}') ORDER BY name`).all() as Array<{ name: string }>).map((c) => c.name),
+        ]),
+      );
+    const fresh = new DatabaseSync(":memory:");
+    fresh.exec(SCHEMA_SQL);
+    const old = new DatabaseSync(":memory:");
+    old.exec(`CREATE TABLE channels (id TEXT PRIMARY KEY);
+      CREATE TABLE pairing_codes (code_hash TEXT, channel_id TEXT, expires_at INTEGER, created_at INTEGER);
+      CREATE TABLE oauth_clients (client_id TEXT PRIMARY KEY, client_name TEXT, redirect_uris TEXT, created_at INTEGER);
+      CREATE TABLE operations (id TEXT, channel_id TEXT, tool TEXT, args_json TEXT, summary TEXT, client_name TEXT, status TEXT, message TEXT, created_at INTEGER, applied_at INTEGER);`);
+    old.exec(read("migrations/0005_link_requests.sql"));
+    assert.deepEqual(columns(old), columns(fresh));
   });
 });

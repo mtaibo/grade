@@ -27,6 +27,8 @@ export interface AISnapshot {
   archives: ArchiveSummary[];
   /** The user lets AIs change Grade (absent: yes). */
   allowsChanges?: boolean;
+  /** The app has a timetable screen; absent in versions that all do. */
+  editsSchedule?: boolean | null;
   /** IANA time zone identifier of the device that generated this snapshot (e.g. "Europe/Madrid"). */
   timeZone?: string | null;
 }

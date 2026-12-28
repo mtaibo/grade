@@ -8,6 +8,7 @@ struct AccountView: View {
     /// Whether Cuenta is the tab on screen: its tip waits for the user to come back to it.
     let isCurrentTab: Bool
     @Environment(Library.self) private var library
+    @Environment(AIConnection.self) private var ai
     @AppStorage(GradeTips.shownKey) private var tipsShown = true
     /// Tips just turned back on from here: this screen's own waits until Cuenta is opened again,
     /// instead of popping up under the finger that asked for them.
@@ -26,6 +27,11 @@ struct AccountView: View {
         let short = info?["CFBundleShortVersionString"] as? String ?? "?"
         let build = info?["CFBundleVersion"] as? String ?? "?"
         return "\(short) (\(build))"
+    }
+
+    private var aiDetail: String {
+        guard ai.isEnabled else { return "Pregunta por tus notas en Claude, ChatGPT…" }
+        return ai.changes.log.first.map { "Último cambio \($0.date.formatted(.relative(presentation: .named)))" } ?? "Activado"
     }
 
     var body: some View {
@@ -117,7 +123,7 @@ struct AccountView: View {
                     NavigationLink {
                         AIConnectView()
                     } label: {
-                        AccountRow(title: "Conectar con IA", detail: "Claude, ChatGPT y otras IAs leen tus notas", symbol: "sparkles")
+                        AccountRow(title: "Conectar con IA", detail: aiDetail, symbol: "sparkles")
                     }
                     NavigationLink {
                         BackupView()

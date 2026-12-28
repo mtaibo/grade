@@ -11,19 +11,35 @@ import {
   timingSafeEqual,
 } from "./crypto.ts";
 import { jsonResponse } from "./channels.ts";
+import {
+  issueAuthorizationCode,
+  linkURL,
+  openLinkRequest,
+  redirectHost,
+  type AuthorizeRequest,
+  type LinkRequest,
+} from "./links.ts";
+import { qrSvg } from "./qr.ts";
 import type { D1Database } from "./types.ts";
 
-const AUTH_CODE_TTL_MS = 2 * 60 * 1000; // 2 minutes
 const MAX_OAUTH_BODY_BYTES = 8 * 1024; // 8 KiB
 const MAX_REDIRECT_URIS = 10;
 const MAX_REDIRECT_URI_LENGTH = 512;
 
-const DCR_LIMIT = 20;
+// Claude and ChatGPT register and trade codes from their own servers, so many people share an
+// address: these only stop floods. The codes themselves can't be guessed.
+const DCR_LIMIT = 1000;
 const DCR_WINDOW_MS = 60 * 60 * 1000; // 1 hour
-const AUTHORIZE_LIMIT = 10;
+const AUTHORIZE_LIMIT = 60; // a whole university can share an address
 const AUTHORIZE_WINDOW_MS = 15 * 60 * 1000; // 15 minutes
-const TOKEN_LIMIT = 30;
+const TOKEN_LIMIT = 1000;
 const TOKEN_WINDOW_MS = 15 * 60 * 1000; // 15 minutes
+const METADATA_LIMIT = 30;
+const METADATA_WINDOW_MS = 15 * 60 * 1000; // 15 minutes
+const METADATA_TTL_MS = 24 * 60 * 60 * 1000; // 1 day
+const METADATA_TIMEOUT_MS = 5000;
+const MAX_METADATA_BYTES = 16 * 1024; // 16 KiB
+const MAX_CLIENT_NAME_LENGTH = 80;
 
 const BLOCKED_CUSTOM_SCHEMES = new Set([
   "http:",
@@ -58,6 +74,7 @@ export function handleAuthorizationServerMetadata(origin: string): Response {
     grant_types_supported: ["authorization_code"],
     code_challenge_methods_supported: ["S256"],
     token_endpoint_auth_methods_supported: ["none"],
+    client_id_metadata_document_supported: true,
     scopes_supported: ["read", "write"],
   });
 }
@@ -116,7 +133,7 @@ export async function handleRegisterClient(
   }
 
   const rawName = typeof body.client_name === "string" ? body.client_name.trim() : "";
-  const clientName = rawName ? rawName.slice(0, 80) : "Cliente MCP";
+  const clientName = rawName ? rawName.slice(0, MAX_CLIENT_NAME_LENGTH) : "Cliente MCP";
   const clientId = randomToken("cli_", 16);
 
   await db
@@ -145,15 +162,16 @@ interface AuthorizeParams {
   redirectUri: string;
   codeChallenge: string;
   state: string;
-  allowWrite?: boolean;
 }
 
 export async function handleAuthorizeGet(
   request: Request,
   db: D1Database,
+  nowMs = Date.now(),
 ): Promise<Response> {
   const url = new URL(request.url);
   const validation = await validateAuthorizeRequest(
+    request,
     {
       clientId: url.searchParams.get("client_id") ?? "",
       redirectUri: url.searchParams.get("redirect_uri") ?? "",
@@ -163,18 +181,15 @@ export async function handleAuthorizeGet(
     url.searchParams.get("response_type") ?? "",
     url.searchParams.get("code_challenge_method") ?? "",
     db,
+    nowMs,
   );
   if ("error" in validation) {
     return htmlResponse(renderErrorPage(validation.error), 400);
   }
-  const nonce = randomToken("", 16);
-  return htmlResponse(
-    renderAuthorizePage(validation.clientName, validation.params, undefined, nonce),
-    200,
-    nonce,
-  );
+  return authorizePage(request, db, validation, nowMs);
 }
 
+/** The code typed by hand, for when Grade can't be opened from this page. */
 export async function handleAuthorizePost(
   request: Request,
   db: D1Database,
@@ -210,53 +225,35 @@ export async function handleAuthorizePost(
     return htmlResponse(renderErrorPage("Formulario de autorización no válido."), 400);
   }
 
-  const allowWrite = form.get("allow_write") === "1";
-  const params: AuthorizeParams = {
-    clientId: String(form.get("client_id") ?? ""),
-    redirectUri: String(form.get("redirect_uri") ?? ""),
-    codeChallenge: String(form.get("code_challenge") ?? ""),
-    state: String(form.get("state") ?? ""),
-    allowWrite,
-  };
-
-  const validation = await validateAuthorizeRequest(params, "code", "S256", db);
+  const validation = await validateAuthorizeRequest(
+    request,
+    {
+      clientId: String(form.get("client_id") ?? ""),
+      redirectUri: String(form.get("redirect_uri") ?? ""),
+      codeChallenge: String(form.get("code_challenge") ?? ""),
+      state: String(form.get("state") ?? ""),
+    },
+    "code",
+    "S256",
+    db,
+    nowMs,
+  );
   if ("error" in validation) {
     return htmlResponse(renderErrorPage(validation.error), 400);
   }
 
   const rawCode = normalizePairingCode(String(form.get("pairing_code") ?? ""));
   if (!PAIRING_CODE_PATTERN.test(rawCode)) {
-    const nonce = randomToken("", 16);
-    return htmlResponse(
-      renderAuthorizePage(
-        validation.clientName,
-        params,
-        "Introduce el código de 8 caracteres que aparece en Grade.",
-        nonce,
-      ),
-      400,
-      nonce,
-    );
+    return authorizePage(request, db, validation, nowMs, "Escribe el código de 8 caracteres que aparece en Grade.");
   }
 
   const codeHash = await sha256Hex(rawCode);
   const pairing = await db
-    .prepare("SELECT channel_id, expires_at FROM pairing_codes WHERE code_hash = ?")
+    .prepare("SELECT channel_id, scope, expires_at FROM pairing_codes WHERE code_hash = ?")
     .bind(codeHash)
-    .first<{ channel_id: string; expires_at: number }>();
-
+    .first<{ channel_id: string; scope: string | null; expires_at: number }>();
   if (!pairing || pairing.expires_at <= nowMs) {
-    const nonce = randomToken("", 16);
-    return htmlResponse(
-      renderAuthorizePage(
-        validation.clientName,
-        params,
-        "Código incorrecto o caducado. Genera uno nuevo en Grade → Cuenta → Conectar con IA.",
-        nonce,
-      ),
-      400,
-      nonce,
-    );
+    return authorizePage(request, db, validation, nowMs, "Ese código no es correcto o ha caducado. Pide otro en Grade.");
   }
 
   // Consume pairing code atomically so it can only ever be redeemed once.
@@ -265,51 +262,33 @@ export async function handleAuthorizePost(
     .bind(codeHash)
     .run();
   if ((consumed.meta.changes ?? 0) !== 1) {
-    const nonce = randomToken("", 16);
-    return htmlResponse(
-      renderAuthorizePage(
-        validation.clientName,
-        params,
-        "Este código ya ha sido usado. Genera uno nuevo en Grade.",
-        nonce,
-      ),
-      400,
-      nonce,
-    );
+    return authorizePage(request, db, validation, nowMs, "Ese código ya se ha usado. Pide otro en Grade.");
   }
 
-  const scope = allowWrite ? "read write" : "read";
-  const authCode = randomToken("grc_", 32);
-  const authCodeHash = await sha256Hex(authCode);
-  await db
-    .prepare(
-      "INSERT INTO oauth_codes (code_hash, channel_id, client_id, client_name, redirect_uri, code_challenge, scope, expires_at, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
-    )
-    .bind(
-      authCodeHash,
-      pairing.channel_id,
-      params.clientId,
-      validation.clientName,
-      params.redirectUri,
-      params.codeChallenge,
-      scope,
-      nowMs + AUTH_CODE_TTL_MS,
-      nowMs,
-    )
-    .run();
-
-  const redirect = new URL(params.redirectUri);
-  redirect.searchParams.set("code", authCode);
-  if (params.state) redirect.searchParams.set("state", params.state);
-
+  const location = await issueAuthorizationCode(
+    db, validation, pairing.channel_id, pairing.scope ?? "read write", nowMs,
+  );
   return new Response(null, {
     status: 302,
     headers: {
-      Location: redirect.toString(),
+      Location: location,
       "Cache-Control": "no-store",
       "Referrer-Policy": "no-referrer",
     },
   });
+}
+
+async function authorizePage(
+  request: Request,
+  db: D1Database,
+  params: AuthorizeRequest,
+  nowMs: number,
+  error?: string,
+): Promise<Response> {
+  const link = await openLinkRequest(request, db, params, nowMs);
+  const nonce = randomToken("", 16);
+  const userAgent = request.headers.get("User-Agent") ?? "";
+  return htmlResponse(renderAuthorizePage(params, link, userAgent, nonce, error), error ? 400 : 200, nonce);
 }
 
 export async function handleToken(
@@ -421,11 +400,13 @@ export async function handleToken(
 }
 
 async function validateAuthorizeRequest(
+  request: Request,
   params: AuthorizeParams,
   responseType: string,
   challengeMethod: string,
   db: D1Database,
-): Promise<{ clientName: string; params: AuthorizeParams } | { error: string }> {
+  nowMs: number,
+): Promise<AuthorizeRequest | { error: string }> {
   if (responseType !== "code") {
     return { error: "Tipo de respuesta no soportado (se esperaba response_type=code)." };
   }
@@ -436,20 +417,113 @@ async function validateAuthorizeRequest(
     return { error: "Faltan client_id o redirect_uri." };
   }
 
-  const client = await db
-    .prepare("SELECT client_name, redirect_uris FROM oauth_clients WHERE client_id = ?")
-    .bind(params.clientId)
-    .first<{ client_name: string; redirect_uris: string }>();
+  const client = isMetadataClientId(params.clientId)
+    ? await loadMetadataClient(request, params.clientId, db, nowMs)
+    : await loadClient(params.clientId, db);
   if (!client) {
-    return { error: "Cliente OAuth no registrado." };
+    return { error: "Grade no reconoce esta aplicación. Quita el conector en la IA y vuelve a añadirlo." };
   }
-
-  const uris = JSON.parse(client.redirect_uris) as string[];
-  if (!uris.includes(params.redirectUri)) {
-    return { error: "La redirect_uri no coincide con las registradas por el cliente." };
+  if (!client.redirectUris.some((uri) => matchesRedirectUri(uri, params.redirectUri))) {
+    return { error: "La dirección de vuelta no es una de las que ha registrado la aplicación." };
   }
+  return { ...params, clientName: client.name };
+}
 
-  return { clientName: client.client_name, params };
+interface OAuthClient {
+  name: string;
+  redirectUris: string[];
+  fetchedAt: number | null;
+}
+
+async function loadClient(clientId: string, db: D1Database): Promise<OAuthClient | null> {
+  const row = await db
+    .prepare("SELECT client_name, redirect_uris, fetched_at FROM oauth_clients WHERE client_id = ?")
+    .bind(clientId)
+    .first<{ client_name: string; redirect_uris: string; fetched_at: number | null }>();
+  return row && {
+    name: row.client_name,
+    redirectUris: JSON.parse(row.redirect_uris) as string[],
+    fetchedAt: row.fetched_at,
+  };
+}
+
+/** A client that identifies itself with the address of its own description (CIMD), as Claude does. */
+export function isMetadataClientId(clientId: string): boolean {
+  let url: URL;
+  try {
+    url = new URL(clientId);
+  } catch {
+    return false;
+  }
+  return (
+    url.protocol === "https:" &&
+    clientId.length <= MAX_REDIRECT_URI_LENGTH &&
+    url.pathname.length > 1 &&
+    !url.port && !url.hash && !url.username && !url.password &&
+    // A public name, never an address or a local one.
+    /\.[a-z][a-z0-9-]*$/i.test(url.hostname) &&
+    !/\.(local|localhost|internal)$/i.test(url.hostname)
+  );
+}
+
+async function loadMetadataClient(
+  request: Request,
+  clientId: string,
+  db: D1Database,
+  nowMs: number,
+): Promise<OAuthClient | null> {
+  const known = await loadClient(clientId, db);
+  if (known?.fetchedAt && nowMs - known.fetchedAt < METADATA_TTL_MS) return known;
+
+  const rl = await checkRateLimit(db, `cimd:${clientIp(request)}`, METADATA_LIMIT, METADATA_WINDOW_MS, nowMs);
+  if (!rl.allowed) return known;
+  const client = await fetchClientMetadata(clientId);
+  // Its server not answering now doesn't undo what it said before.
+  if (!client) return known;
+  await db
+    .prepare(
+      `INSERT INTO oauth_clients (client_id, client_name, redirect_uris, created_at, fetched_at) VALUES (?, ?, ?, ?, ?)
+       ON CONFLICT(client_id) DO UPDATE SET
+         client_name = excluded.client_name, redirect_uris = excluded.redirect_uris, fetched_at = excluded.fetched_at`,
+    )
+    .bind(clientId, client.name, JSON.stringify(client.redirectUris), nowMs, nowMs)
+    .run();
+  return { ...client, fetchedAt: nowMs };
+}
+
+async function fetchClientMetadata(clientId: string): Promise<{ name: string; redirectUris: string[] } | null> {
+  try {
+    const response = await fetch(clientId, {
+      headers: { Accept: "application/json" },
+      redirect: "manual",
+      signal: AbortSignal.timeout(METADATA_TIMEOUT_MS),
+    });
+    if (response.status !== 200) return null;
+    if (Number(response.headers.get("Content-Length") ?? 0) > MAX_METADATA_BYTES) return null;
+    const text = await response.text();
+    if (text.length > MAX_METADATA_BYTES) return null;
+    const doc = JSON.parse(text) as Record<string, unknown>;
+    if (doc.client_id !== clientId || !Array.isArray(doc.redirect_uris)) return null;
+    const redirectUris = doc.redirect_uris.filter(
+      (uri): uri is string =>
+        typeof uri === "string" && uri.length <= MAX_REDIRECT_URI_LENGTH && isAllowedRedirectUri(uri),
+    );
+    if (!redirectUris.length || redirectUris.length > MAX_REDIRECT_URIS) return null;
+    const name = typeof doc.client_name === "string" ? doc.client_name.trim() : "";
+    return { name: (name || new URL(clientId).hostname).slice(0, MAX_CLIENT_NAME_LENGTH), redirectUris };
+  } catch {
+    return null;
+  }
+}
+
+/** Exact, but for the port of a program on the user's own computer, new each time (RFC 8252 §7.3). */
+export function matchesRedirectUri(registered: string, requested: string): boolean {
+  if (registered === requested) return true;
+  if (!isAllowedRedirectUri(requested)) return false;
+  const a = new URL(registered);
+  const b = new URL(requested);
+  if (a.protocol !== "http:" || b.protocol !== "http:") return false;
+  return a.hostname === b.hostname && a.pathname === b.pathname && a.search === b.search;
 }
 
 async function parseTokenBody(request: Request): Promise<Record<string, string> | "too_large" | null> {
@@ -515,7 +589,7 @@ function htmlResponse(
   // Deliberately omit `form-action`: in CSP3 (Chrome/Safari), `form-action` also applies
   // to 302 redirects after a form POST, which silently blocks OAuth callback redirects to
   // external origins or custom URL schemes after the one-time pairing code is consumed.
-  const cspParts = ["default-src 'none'", "style-src 'unsafe-inline'", "img-src 'self'"];
+  const cspParts = ["default-src 'none'", "style-src 'unsafe-inline'", "img-src 'self'", "connect-src 'self'"];
   if (scriptNonce) cspParts.push(`script-src 'nonce-${scriptNonce}'`);
   cspParts.push("frame-ancestors 'none'");
   return new Response(html, {
@@ -603,13 +677,22 @@ const SHARED_STYLES = `
     }
     input[type="text"]::placeholder { color: var(--placeholder); }
     input[type="text"]:focus { border-color: var(--accent); box-shadow: 0 0 0 3px var(--focus-ring); }
-    .perm {
-      display: flex; align-items: flex-start; gap: 10px; margin-top: 14px; padding: 12px;
-      border-radius: 12px; border: 1px solid var(--border); cursor: pointer; font-weight: 400;
+    .lead { color: var(--muted); }
+    .link { text-align: center; }
+    .number { margin: 4px 0 18px; font: 700 64px/1 ui-rounded, -apple-system, system-ui, sans-serif; letter-spacing: 0.02em; font-variant-numeric: tabular-nums; }
+    .link p { margin-bottom: 6px; }
+    .qr { display: block; width: 184px; height: 184px; margin: 0 auto 12px; border-radius: 16px; border: 1px solid var(--border); }
+    .button {
+      display: block; padding: 13px 16px; border-radius: 12px; background: var(--accent); color: #fff;
+      font-size: 16px; font-weight: 600; text-decoration: none; text-align: center;
     }
-    .perm input[type="checkbox"] { margin: 3px 0 0; width: 16px; height: 16px; accent-color: var(--accent); flex: 0 0 auto; }
-    .perm span { font-size: 13px; line-height: 1.4; color: var(--text); }
-    .perm small { display: block; color: var(--muted); font-size: 12px; margin-top: 2px; }
+    .button:hover { background: var(--accent-hover); }
+    .plain { color: var(--accent); font-size: 14px; text-decoration: none; }
+    .status { margin: 16px 0 0; font-size: 14px; color: var(--muted); text-align: center; }
+    details { margin-top: 20px; padding-top: 16px; border-top: 1px solid var(--border); }
+    summary { cursor: pointer; font-size: 14px; color: var(--accent); }
+    details form { margin-top: 14px; }
+    [hidden] { display: none !important; }
     button {
       width: 100%; margin-top: 16px; padding: 13px 16px; border: 0; border-radius: 12px;
       background: var(--accent); color: #fff; font-size: 16px; font-weight: 600; cursor: pointer;
@@ -623,23 +706,45 @@ const SHARED_STYLES = `
 `;
 
 function renderAuthorizePage(
-  clientName: string,
-  params: AuthorizeParams,
+  params: AuthorizeRequest,
+  link: LinkRequest | null,
+  userAgent: string,
+  nonce: string,
   error?: string,
-  scriptNonce = "",
 ): string {
-  const safeClient = escapeHtml(clientName);
-  const errorBanner = error
-    ? `<p class="error" role="alert">${escapeHtml(error)}</p>`
-    : "";
-  const nonceAttr = scriptNonce ? ` nonce="${escapeHtml(scriptNonce)}"` : "";
-  const checkedAttr = params.allowWrite ? " checked" : "";
+  const client = escapeHtml(params.clientName);
+  const host = escapeHtml(redirectHost(params.redirectUri));
+  const again = `/oauth/authorize?${new URLSearchParams({
+    response_type: "code",
+    client_id: params.clientId,
+    redirect_uri: params.redirectUri,
+    code_challenge: params.codeChallenge,
+    code_challenge_method: "S256",
+    ...(params.state ? { state: params.state } : {}),
+  })}`;
+  const onPhone = /iPhone|iPad|iPod/.test(userAgent);
+  const onMac = !onPhone && /Macintosh/.test(userAgent);
+  let approve = "";
+  if (link) {
+    const url = escapeHtml(linkURL(link.id));
+    approve = `
+    <section class="link" id="link" data-id="${escapeHtml(link.id)}" data-secret="${escapeHtml(link.secret)}">
+      ${onPhone ? "" : `${qrSvg(linkURL(link.id), "Código QR para abrir Grade")}
+      <p>Escanéalo con la cámara del iPhone y toca este número en Grade:</p>`}
+      ${onPhone ? "<p>Abre Grade y toca este número:</p>" : ""}
+      <p class="number">${link.number}</p>
+      ${onPhone ? `<a class="button" href="${url}">Abrir Grade</a>` : ""}
+      ${onMac ? `<a class="plain" href="${url}">Abrir Grade en este Mac</a>` : ""}
+      <p class="status" id="status" role="status">Esperando tu respuesta en Grade…</p>
+    </section>
+    <a class="button" id="again" href="${escapeHtml(again)}" hidden>Volver a empezar</a>`;
+  }
   return `<!doctype html>
 <html lang="es">
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>Conectar con Grade</title>
+  <title>Conectar ${client} con Grade</title>
   <link rel="icon" href="/favicon.ico" sizes="any" />
   <link rel="icon" href="/favicon.png" type="image/png" sizes="32x32" />
   <link rel="apple-touch-icon" href="/apple-touch-icon.png" sizes="180x180" />
@@ -648,50 +753,88 @@ function renderAuthorizePage(
 <body>
   <main class="card">
     <div class="brand">
-      <img src="/icon.png" alt="Grade" width="36" height="36" />
-      <h1>Conectar con Grade</h1>
+      <img src="/icon.png" alt="" width="36" height="36" />
+      <h1>Conectar ${client}</h1>
     </div>
-    <p><strong>${safeClient}</strong> pide acceso para leer tus asignaturas, notas, fechas y horario.</p>
-    <p class="muted">Abre Grade → Cuenta → Conectar con IA → Obtener código de vinculación e introdúcelo aquí.</p>
-    ${errorBanner}
-    <form method="POST" action="/oauth/authorize">
-      <input type="hidden" name="client_id" value="${escapeHtml(params.clientId)}" />
-      <input type="hidden" name="redirect_uri" value="${escapeHtml(params.redirectUri)}" />
-      <input type="hidden" name="code_challenge" value="${escapeHtml(params.codeChallenge)}" />
-      <input type="hidden" name="state" value="${escapeHtml(params.state)}" />
-      <label for="pairing_code">Código de vinculación</label>
-      <input id="pairing_code" name="pairing_code" type="text" autocomplete="one-time-code" autocapitalize="characters" spellcheck="false" placeholder="ABCD-EFGH" maxlength="11" autofocus required />
-      <label class="perm">
-        <input type="checkbox" name="allow_write" value="1"${checkedAttr} />
-        <span>
-          Permitir también proponer cambios
-          <small>Notas, fechas, evaluación y horario. Siempre revisables y reversibles en Grade (requiere «Permitir cambios» activo).</small>
-        </span>
-      </label>
-      <button type="submit">Autorizar</button>
-    </form>
+    <p class="lead">Podrá ver tus asignaturas, notas, fechas y expediente. En Grade eliges si también puede hacer cambios. Al terminar volverás a <strong>${host}</strong>.</p>${approve}
+    <details id="by-code"${error || !link ? " open" : ""}>
+      <summary>Usar un código</summary>
+      <form method="POST" action="/oauth/authorize">
+        <input type="hidden" name="client_id" value="${escapeHtml(params.clientId)}" />
+        <input type="hidden" name="redirect_uri" value="${escapeHtml(params.redirectUri)}" />
+        <input type="hidden" name="code_challenge" value="${escapeHtml(params.codeChallenge)}" />
+        <input type="hidden" name="state" value="${escapeHtml(params.state)}" />
+        <p class="muted">Lo tienes en Grade → Cuenta → Conectar con IA → Conectar una IA → Usar un código.</p>
+        ${error ? `<p class="error" role="alert">${escapeHtml(error)}</p>` : ""}
+        <label for="pairing_code">Código de Grade</label>
+        <input id="pairing_code" name="pairing_code" type="text" autocomplete="one-time-code" autocapitalize="characters" spellcheck="false" placeholder="ABCD-EFGH" maxlength="11" required />
+        <button type="submit">Conectar</button>
+      </form>
+    </details>
   </main>
-  <script${nonceAttr}>
+  <script nonce="${escapeHtml(nonce)}">
     (() => {
       const form = document.querySelector("form");
-      const button = form && form.querySelector('button[type="submit"]');
-      if (!form || !button) return;
-      let submitted = false;
+      const button = form.querySelector('button[type="submit"]');
       const idleLabel = button.textContent;
+      let submitted = false;
       form.addEventListener("submit", (event) => {
-        if (submitted) {
-          event.preventDefault();
-          return;
-        }
+        if (submitted) return event.preventDefault();
         submitted = true;
         button.disabled = true;
-        button.textContent = "Autorizando…";
+        button.textContent = "Conectando…";
       });
       window.addEventListener("pageshow", () => {
         submitted = false;
         button.disabled = false;
         button.textContent = idleLabel;
       });
+
+      const link = document.getElementById("link");
+      if (!link) return;
+      const status = document.getElementById("status");
+      const again = document.getElementById("again");
+      const body = JSON.stringify({ id: link.dataset.id, secret: link.dataset.secret });
+      let finished = false;
+      let asking = false;
+      let timer;
+      const end = (text) => {
+        finished = true;
+        link.replaceChildren(status);
+        status.textContent = text;
+        document.getElementById("by-code").hidden = true;
+      };
+      const ask = async () => {
+        clearTimeout(timer);
+        if (finished || asking || submitted) return;
+        asking = true;
+        try {
+          const response = await fetch("/oauth/link/status", {
+            method: "POST", headers: { "Content-Type": "application/json" }, body,
+          });
+          const answer = await response.json();
+          if (answer.status === "approved") {
+            end("Conectado. Volviendo…");
+            // Stays as a button in case the browser won't open another app by itself.
+            again.textContent = "Continuar";
+            again.href = answer.redirect;
+            again.hidden = false;
+            location.assign(answer.redirect);
+          } else if (answer.status === "denied") {
+            end("No se ha conectado: la solicitud se rechazó en Grade.");
+            again.hidden = false;
+          } else if (answer.status === "expired") {
+            end("La solicitud ha caducado.");
+            again.hidden = false;
+          }
+        } catch {
+          // No connection for a moment: it asks again.
+        }
+        asking = false;
+        if (!finished) timer = setTimeout(ask, 2000);
+      };
+      document.addEventListener("visibilitychange", () => { if (!document.hidden) ask(); });
+      timer = setTimeout(ask, 2000);
     })();
   </script>
 </body>

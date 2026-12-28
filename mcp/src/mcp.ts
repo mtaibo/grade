@@ -1,4 +1,4 @@
-import type { AuthenticatedReader } from "./channels.ts";
+import type { AuthenticatedReader, ChannelFlags } from "./channels.ts";
 import {
   authenticateReader,
   jsonResponse,
@@ -13,7 +13,7 @@ import {
   listChanges,
   WRITE_TOOL_DEFINITIONS,
 } from "./operations.ts";
-import { callTool, TOOL_DEFINITIONS } from "./tools.ts";
+import { callTool, TOOL_DEFINITIONS, type McpToolDefinition } from "./tools.ts";
 import type { AISnapshot, D1Database } from "./types.ts";
 
 const SUPPORTED_VERSIONS = ["2025-06-18", "2025-03-26", "2024-11-05"];
@@ -144,10 +144,7 @@ async function dispatchOne(
     case "initialize": {
       const requested = typeof msg.params?.protocolVersion === "string" ? msg.params.protocolVersion : "";
       const protocolVersion = SUPPORTED_VERSIONS.includes(requested) ? requested : DEFAULT_VERSION;
-      const flags = ctx.reader.canWrite
-        ? await loadChannelFlags(ctx.db, ctx.reader.channelId)
-        : { hasSnapshot: true, allowsChanges: false };
-      const writable = ctx.reader.canWrite && flags.allowsChanges;
+      const flags = await loadChannelFlags(ctx.db, ctx.reader.channelId);
       return {
         jsonrpc: "2.0",
         id,
@@ -157,13 +154,11 @@ async function dispatchOne(
           serverInfo: {
             name: "grade-mcp",
             title: "Grade",
-            version: "1.1.0",
+            version: "2.0.0",
             websiteUrl: "https://grade.migueltaibo.com",
             icons: [{ src: `${ctx.origin}/icon.png`, mimeType: "image/png", sizes: ["256x256"] }],
           },
-          instructions: writable
-            ? "The user's Grade academic tracker: read subjects/record (list_subjects), full evaluation trees (get_subject), dates (upcoming_dates), and timetable (get_schedule); or propose changes via set_grade, set_date, set_notes, add_subject, edit_evaluation, and edit_schedule. Keep node 'id' values from get_subject when editing evaluations, and use dry_run: true to preview grade impact. Queued changes are applied by Grade (undoable there); check status with list_changes."
-            : "The user's Grade academic tracker (read-only access): read subjects and academic record (list_subjects), full evaluation trees and grades (get_subject), exams/deadlines (upcoming_dates), and class timetable (get_schedule).",
+          instructions: instructions(ctx.reader, flags),
         },
       };
     }
@@ -177,15 +172,13 @@ async function dispatchOne(
 
     case "tools/list": {
       if (isNotification) return null;
-      let includeWriteTools = false;
-      if (ctx.reader.canWrite) {
-        const flags = await loadChannelFlags(ctx.db, ctx.reader.channelId);
-        includeWriteTools = flags.allowsChanges;
-      }
-      const tools = includeWriteTools
-        ? [...TOOL_DEFINITIONS, ...WRITE_TOOL_DEFINITIONS]
-        : TOOL_DEFINITIONS;
-      return { jsonrpc: "2.0", id, result: { tools } };
+      const tools = availableTools(ctx.reader, await loadChannelFlags(ctx.db, ctx.reader.channelId));
+      return {
+        jsonrpc: "2.0",
+        id,
+        // The title goes in the annotations too, where clients of older protocol versions look.
+        result: { tools: tools.map((t) => ({ ...t, annotations: { title: t.title, ...t.annotations } })) },
+      };
     }
 
     case "tools/call": {
@@ -213,7 +206,7 @@ async function dispatchOne(
             content: [
               {
                 type: "text",
-                text: "No hay ningún snapshot sincronizado todavía. Abre Grade para enviar tus datos.",
+                text: "Grade hasn't sent the user's data yet. Ask them to open Grade on their iPhone or Mac.",
               },
             ],
             isError: true,
@@ -230,6 +223,27 @@ async function dispatchOne(
     default:
       return isNotification ? null : rpcError(id, -32601, `Method not found: ${msg.method}`);
   }
+}
+
+/** What this connection can use: changes only if it may, the timetable only if there is one. */
+function availableTools(reader: AuthenticatedReader, flags: ChannelFlags): McpToolDefinition[] {
+  const tools = reader.canWrite && flags.allowsChanges
+    ? [...TOOL_DEFINITIONS, ...WRITE_TOOL_DEFINITIONS]
+    : TOOL_DEFINITIONS;
+  return tools.filter((tool) => {
+    if (tool.name === "get_schedule") return flags.hasSchedules || flags.editsSchedule;
+    if (tool.name === "edit_schedule") return flags.editsSchedule;
+    return true;
+  });
+}
+
+function instructions(reader: AuthenticatedReader, flags: ChannelFlags): string {
+  const names = new Set(availableTools(reader, flags).map((t) => t.name));
+  let text = "The user's Grade academic tracker: subjects and academic record (list_subjects), full evaluation trees and grades (get_subject), exams and deadlines (upcoming_dates)";
+  text += names.has("get_schedule") ? ", class timetable (get_schedule)." : ".";
+  if (!names.has("set_grade")) return `${text} This connection is read-only.`;
+  text += ` Changes: set_grade, set_date, set_notes, add_subject, edit_evaluation${names.has("edit_schedule") ? ", edit_schedule" : ""}.`;
+  return `${text} Node 'id' values from get_subject stay the same when editing evaluations, and dry_run: true previews the effect on grades. Changes are queued: Grade applies them when it's open on the user's iPhone or Mac, and the user can undo them there. list_changes tells whether they went in.`;
 }
 
 function rpcError(id: string | number | null, code: number, message: string): JsonRpcResponse {

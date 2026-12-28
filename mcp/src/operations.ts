@@ -28,9 +28,10 @@ const MAX_SUBJECT_NAME_LENGTH = 160;
 const ISO_DAY = /^\d{4}-\d{2}-\d{2}$/;
 const CLOCK = /^([01]?\d|2[0-3]):[0-5]\d$/;
 
-const WRITE_SAFE: McpToolAnnotations = {
+/** Replaces what was there; the same call twice leaves the same. */
+const WRITE_REPLACE: McpToolAnnotations = {
   readOnlyHint: false,
-  destructiveHint: false,
+  destructiveHint: true,
   idempotentHint: true,
   openWorldHint: false,
 };
@@ -69,6 +70,7 @@ const sittingArg = {
 export const WRITE_TOOL_DEFINITIONS: McpToolDefinition[] = [
   {
     name: "set_grade",
+    title: "Set a grade",
     description:
       "Enter or clear a grade on one leaf (grade or bonus) of a subject's evaluation tree. Queued for Grade to apply (undoable there).",
     inputSchema: {
@@ -83,10 +85,11 @@ export const WRITE_TOOL_DEFINITIONS: McpToolDefinition[] = [
       required: ["subject", "item", "value"],
       additionalProperties: false,
     },
-    annotations: WRITE_SAFE,
+    annotations: WRITE_REPLACE,
   },
   {
     name: "set_date",
+    title: "Set a date",
     description:
       "Set or clear a date: the sitting's final exam (omit 'item') or an evaluation item's due/exam date. Local time without timezone: 'YYYY-MM-DDTHH:MM' or 'YYYY-MM-DD'.",
     inputSchema: {
@@ -101,10 +104,11 @@ export const WRITE_TOOL_DEFINITIONS: McpToolDefinition[] = [
       required: ["subject", "date"],
       additionalProperties: false,
     },
-    annotations: WRITE_SAFE,
+    annotations: WRITE_REPLACE,
   },
   {
     name: "set_notes",
+    title: "Write subject notes",
     description: "Replace the free-text notes of a subject.",
     inputSchema: {
       type: "object",
@@ -112,10 +116,11 @@ export const WRITE_TOOL_DEFINITIONS: McpToolDefinition[] = [
       required: ["subject", "text"],
       additionalProperties: false,
     },
-    annotations: WRITE_SAFE,
+    annotations: WRITE_REPLACE,
   },
   {
     name: "add_subject",
+    title: "Add a subject",
     description:
       "Add a subject with either flat 'items' (weights adding up to 100 or 1), a full 'evaluation' tree (same node format as edit_evaluation/get_subject), or neither (single grade).",
     inputSchema: {
@@ -151,6 +156,7 @@ export const WRITE_TOOL_DEFINITIONS: McpToolDefinition[] = [
   },
   {
     name: "edit_evaluation",
+    title: "Edit how a subject is graded",
     description:
       "Edit a subject's evaluation tree: 'update' one item/group (rename keeping grades, weight, minimum, scale, recovery, combination, absorption, formula), 'add' a child node to a group, 'remove' a child, or 'replace' the full tree. Pass 'sibling_weights' or 'rebalance: true' so weighted averages total 100%. Use 'dry_run: true' to preview preserved/lost grades.",
     inputSchema: {
@@ -187,6 +193,7 @@ export const WRITE_TOOL_DEFINITIONS: McpToolDefinition[] = [
   },
   {
     name: "edit_schedule",
+    title: "Edit the class timetable",
     description:
       "Manage class timetables: 'configure' (create or update schedule name, start_date/end_date, free_days), 'add_class' (add recurring weekly class), 'change_class' (single-day cancel/restore/move/reset), or 'remove_class' (remove weekly class entirely or from a date).",
     inputSchema: {
@@ -233,6 +240,7 @@ export const WRITE_TOOL_DEFINITIONS: McpToolDefinition[] = [
   },
   {
     name: "list_changes",
+    title: "Check requested changes",
     description: "List recently queued AI changes and whether Grade has applied them.",
     inputSchema: { type: "object", properties: {}, additionalProperties: false },
     annotations: READ_STATUS,
@@ -250,6 +258,8 @@ const LEGACY_WRITE_TOOLS = new Set([
   "change_class",
   "remove_class",
 ]);
+
+const SCHEDULE_OPERATIONS = new Set(["set_schedule", "add_class", "change_class", "remove_class"]);
 
 const WRITE_TOOLS = new Set([
   ...WRITE_TOOL_DEFINITIONS.map((t) => t.name),
@@ -312,11 +322,11 @@ export async function callWriteTool(
 
   if (!reader.canWrite) {
     return error(
-      "This AI connection only has read-only access. Re-link it and enable 'Permitir también proponer cambios' (or create a read+write personal token) to propose changes.",
+      "This connection can only read Grade. The user can let it make changes in Grade: Cuenta → Conectar con IA → this AI → «Leer y cambiar».",
     );
   }
   if (!allowsChanges || snapshot.allowsChanges === false) {
-    return error("The user hasn't allowed AIs to change Grade (Cuenta → Datos → Conectar con IA → Permitir cambios).");
+    return error("The user hasn't allowed AIs to change Grade (Cuenta → Conectar con IA).");
   }
 
   const pendingRow = await db
@@ -334,6 +344,10 @@ export async function callWriteTool(
     ({ opTool, opArgs } = resolveOperationTool(name, args));
   } catch (e) {
     return error((e as Error).message);
+  }
+
+  if (snapshot.editsSchedule === false && SCHEDULE_OPERATIONS.has(opTool)) {
+    return error("The user's version of Grade has no class timetable, so it can't be changed.");
   }
 
   // For schedule mutations, check whether prior pending schedule edits exist before strict snapshot lookup.
@@ -371,9 +385,9 @@ export async function callWriteTool(
   const id = randomUUID();
   await db
     .prepare(
-      "INSERT INTO operations (id, channel_id, tool, args_json, summary, client_name, status, created_at) VALUES (?, ?, ?, ?, ?, ?, 'pending', ?)",
+      "INSERT INTO operations (id, channel_id, tool, args_json, summary, client_name, status, created_at, token_id) VALUES (?, ?, ?, ?, ?, ?, 'pending', ?, ?)",
     )
-    .bind(id, reader.channelId, opTool, JSON.stringify(checked.args), checked.summary, reader.name, nowMs)
+    .bind(id, reader.channelId, opTool, JSON.stringify(checked.args), checked.summary, reader.name, nowMs, reader.tokenId)
     .run();
   const responsePayload: Record<string, unknown> = {
     queued: true,

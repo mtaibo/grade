@@ -110,6 +110,14 @@ struct GradeApp: App {
             }
         }
         .animation(.smooth(duration: 0.4), value: isOnboarding)
+        // The page of an AI that wants to be linked (grade://link…), once the welcome is over.
+        .onOpenURL { ai.open($0) }
+        .sheet(item: Binding(
+            get: { isOnboarding ? nil : ai.incomingLink },
+            set: { if $0 == nil, !isOnboarding { ai.incomingLink = nil } }
+        )) { link in
+            AILinkView(link: link)
+        }
         .modifier(AppAccent())
         .modifier(BackupImportHost(center: backupCenter, library: library))
         .environment(library)
@@ -144,8 +152,11 @@ struct GradeApp: App {
             case .active:
                 library.reloadIfNeeded()
                 Task { await cloud.refreshOnOpening() }
-                ai.publishIfStale()
-                Task { await ai.checkForChanges() }
+                Task {
+                    await ai.finishPending()
+                    ai.publishIfStale()
+                    await ai.checkForChanges()
+                }
             case .background:
                 cloud.syncBeforeSuspension()
                 #if os(iOS)
@@ -165,6 +176,8 @@ struct GradeApp: App {
             let generation = GradeTips.generation
             if let domain = Bundle.main.bundleIdentifier { UserDefaults.standard.removePersistentDomain(forName: domain) }
             tipsGeneration = generation + 1
+            // After clearing the preferences, where it notes what's left to erase.
+            Task { await ai.erase() }
             GradeTips.setShown(true)
             selectedTab = .subjects
             appSession = UUID()

@@ -78,6 +78,14 @@ final class AIChanges {
         // Only in logs from versions with a timetable.
         case restoreSchedule(ClassSchedule)
         case removeSchedule(UUID)
+
+        var recordID: UUID? {
+            switch self {
+            case .restoreRecord(let record): record.id
+            case .removeRecord(let id): id
+            case .restoreSchedule, .removeSchedule: nil
+            }
+        }
     }
 
     struct Applied: Codable, Identifiable, Equatable {
@@ -86,6 +94,8 @@ final class AIChanges {
         let clientName: String
         let date: Date
         let undo: [Undo]
+        /// The subject right after the change, to tell what's been edited since. Absent in older logs.
+        var after: SubjectRecord?
         var isUndone = false
     }
 
@@ -128,7 +138,10 @@ final class AIChanges {
             }
             do {
                 let undo = try apply(operation)
-                record(Applied(id: operation.id, summary: operation.summary, clientName: operation.clientName, date: .now, undo: undo))
+                record(Applied(
+                    id: operation.id, summary: operation.summary, clientName: operation.clientName, date: .now,
+                    undo: undo, after: undo.lazy.compactMap(\.recordID).first.flatMap(library.record(id:))
+                ))
                 outcomes.append((operation.id, "applied", nil))
                 applied += 1
             } catch {
@@ -150,14 +163,28 @@ final class AIChanges {
         return applied
     }
 
-    /// Puts back what was there before the change.
+    /// Whether undoing it would also lose something edited in that subject afterwards.
+    func losesLaterEdits(_ change: Applied) -> Bool {
+        change.undo.contains { step in
+            guard let id = step.recordID, let current = library.record(id: id) else { return false }
+            guard let after = change.after else { return true }
+            if case .restoreRecord(let before) = step {
+                return RecordUndo.undo(before: before, after: after, current: current) == nil
+            }
+            return current != after
+        }
+    }
+
+    /// Takes the change back and keeps what's been edited since, unless both touched the same
+    /// (`losesLaterEdits`): then the subject goes back whole to how it was.
     func undo(_ change: Applied) {
         guard let index = log.firstIndex(where: { $0.id == change.id }), !log[index].isUndone else { return }
         for step in change.undo.reversed() {
             switch step {
             case .restoreRecord(let record):
-                if library.record(id: record.id) != nil {
-                    library.update(record)
+                if let current = library.record(id: record.id) {
+                    let kept = change.after.flatMap { RecordUndo.undo(before: record, after: $0, current: current) }
+                    library.update(kept ?? record)
                 }
             case .removeRecord(let id):
                 library.deleteSubject(id: id)
@@ -169,6 +196,12 @@ final class AIChanges {
         }
         log[index].isUndone = true
         save()
+    }
+
+    /// «Borrar todos los datos»: the log holds copies of the subjects it changed.
+    func forgetAll() {
+        log = []
+        try? FileManager.default.removeItem(at: logURL)
     }
 
     private func record(_ change: Applied) {

@@ -17,7 +17,7 @@ const PAIRING_TTL_MS = 5 * 60 * 1000; // 5 minutes
 const MAX_TOKEN_NAME_LENGTH = 80;
 const MAX_TOKENS_PER_CHANNEL = 30;
 const LAST_USED_THROTTLE_MS = 60 * 1000; // 1 write per minute max per token
-const CHANNEL_CREATE_LIMIT = 10;
+const CHANNEL_CREATE_LIMIT = 100; // a whole university can share an address
 const CHANNEL_CREATE_WINDOW_MS = 60 * 60 * 1000; // 1 hour
 
 export interface AuthenticatedChannel {
@@ -97,18 +97,34 @@ export async function authenticateReader(
   };
 }
 
+export interface ChannelFlags {
+  hasSnapshot: boolean;
+  allowsChanges: boolean;
+  /** There's a timetable to read. */
+  hasSchedules: boolean;
+  /** The user's version of Grade has a timetable screen (absent in the copy: it does). */
+  editsSchedule: boolean;
+}
+
 export async function loadChannelFlags(
   db: D1Database,
   channelId: string,
-): Promise<{ hasSnapshot: boolean; allowsChanges: boolean }> {
+): Promise<ChannelFlags> {
   const row = await db
-    .prepare("SELECT allows_changes, snapshot_json IS NOT NULL AS has_snapshot FROM channels WHERE id = ?")
+    .prepare(
+      `SELECT allows_changes, snapshot_json IS NOT NULL AS has_snapshot,
+         COALESCE(json_array_length(snapshot_json, '$.schedules'), 0) > 0 AS has_schedules,
+         COALESCE(json_extract(snapshot_json, '$.editsSchedule'), 1) AS edits_schedule
+       FROM channels WHERE id = ?`,
+    )
     .bind(channelId)
-    .first<{ allows_changes: number | null; has_snapshot: number }>();
-  if (!row) return { hasSnapshot: false, allowsChanges: false };
+    .first<{ allows_changes: number | null; has_snapshot: number; has_schedules: number; edits_schedule: number }>();
+  if (!row) return { hasSnapshot: false, allowsChanges: false, hasSchedules: false, editsSchedule: false };
   return {
     hasSnapshot: Boolean(row.has_snapshot),
     allowsChanges: row.allows_changes === 1,
+    hasSchedules: row.has_schedules === 1,
+    editsSchedule: row.edits_schedule === 1,
   };
 }
 
@@ -261,6 +277,17 @@ export async function handleCreatePairingCode(
   const auth = await authenticateWriter(request, db);
   if (!auth) return jsonResponse({ error: "unauthorized" }, 401);
 
+  // What the AI may do, chosen in the app. Versions before that choice send no body and have a
+  // switch of their own for changes, which the copy carries.
+  const read = await readTextLimited(request, MAX_SMALL_BODY_BYTES);
+  if ("tooLarge" in read) return jsonResponse({ error: "payload_too_large" }, 413);
+  let canWrite = true;
+  try {
+    if (read.text.trim()) canWrite = JSON.parse(read.text)?.canWrite !== false;
+  } catch {
+    return jsonResponse({ error: "invalid_json" }, 400);
+  }
+
   // Clean up expired codes globally and replace any prior unused code for this channel.
   await db
     .prepare("DELETE FROM pairing_codes WHERE expires_at <= ? OR channel_id = ?")
@@ -274,9 +301,9 @@ export async function handleCreatePairingCode(
     try {
       await db
         .prepare(
-          "INSERT INTO pairing_codes (code_hash, channel_id, expires_at, created_at) VALUES (?, ?, ?, ?)",
+          "INSERT INTO pairing_codes (code_hash, channel_id, expires_at, created_at, scope) VALUES (?, ?, ?, ?, ?)",
         )
-        .bind(hash, auth.channelId, expiresAt, nowMs)
+        .bind(hash, auth.channelId, expiresAt, nowMs, canWrite ? "read write" : "read")
         .run();
       return jsonResponse({
         code,
@@ -395,7 +422,42 @@ export async function handleRevokeToken(
   if ((res.meta.changes ?? 0) === 0) {
     return jsonResponse({ error: "not_found" }, 404);
   }
+  await dropPendingChanges(db, auth.channelId, tokenId);
   return jsonResponse({ ok: true });
+}
+
+/** PATCH /api/tokens/<id>: lets a connection change Grade, or only read it. */
+export async function handleUpdateToken(
+  request: Request,
+  db: D1Database,
+  tokenId: string,
+): Promise<Response> {
+  const auth = await authenticateWriter(request, db);
+  if (!auth) return jsonResponse({ error: "unauthorized" }, 401);
+  const read = await readTextLimited(request, MAX_SMALL_BODY_BYTES);
+  if ("tooLarge" in read) return jsonResponse({ error: "payload_too_large" }, 413);
+  let canWrite: unknown;
+  try {
+    canWrite = JSON.parse(read.text)?.canWrite;
+  } catch {
+    return jsonResponse({ error: "invalid_json" }, 400);
+  }
+  if (typeof canWrite !== "boolean") return jsonResponse({ error: "invalid_request" }, 400);
+  const res = await db
+    .prepare("UPDATE oauth_tokens SET scope = ? WHERE id = ? AND channel_id = ?")
+    .bind(canWrite ? "read write" : "read", tokenId, auth.channelId)
+    .run();
+  if ((res.meta.changes ?? 0) === 0) return jsonResponse({ error: "not_found" }, 404);
+  if (!canWrite) await dropPendingChanges(db, auth.channelId, tokenId);
+  return jsonResponse({ ok: true });
+}
+
+/** What a connection asked for and Grade hasn't applied yet doesn't outlive its permission. */
+async function dropPendingChanges(db: D1Database, channelId: string, tokenId: string): Promise<void> {
+  await db
+    .prepare("DELETE FROM operations WHERE channel_id = ? AND token_id = ? AND status = 'pending'")
+    .bind(channelId, tokenId)
+    .run();
 }
 
 export async function handleDeleteChannel(
@@ -407,6 +469,7 @@ export async function handleDeleteChannel(
 
   // Explicit cleanup in addition to ON DELETE CASCADE, in case foreign keys are ever off.
   await db.prepare("DELETE FROM pairing_codes WHERE channel_id = ?").bind(auth.channelId).run();
+  await db.prepare("DELETE FROM link_requests WHERE channel_id = ?").bind(auth.channelId).run();
   await db.prepare("DELETE FROM oauth_codes WHERE channel_id = ?").bind(auth.channelId).run();
   await db.prepare("DELETE FROM oauth_tokens WHERE channel_id = ?").bind(auth.channelId).run();
   await db.prepare("DELETE FROM calendars WHERE channel_id = ?").bind(auth.channelId).run();

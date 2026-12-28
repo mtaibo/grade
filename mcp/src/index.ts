@@ -8,6 +8,7 @@ import {
   handleListTokens,
   handlePutSnapshot,
   handleRevokeToken,
+  handleUpdateToken,
   jsonResponse,
 } from "./channels.ts";
 import {
@@ -31,6 +32,7 @@ import {
   handleRegisterClient,
   handleToken,
 } from "./oauth.ts";
+import { handleAnswerLink, handleGetLink, handleLinkStatus } from "./links.ts";
 import type { Env } from "./types.ts";
 
 function isCorsPublicPath(path: string): boolean {
@@ -88,9 +90,11 @@ export async function handleRequest(
   else if (path === "/oauth/register" && request.method === "POST") {
     response = await handleRegisterClient(request, env.DB, nowMs);
   } else if (path === "/oauth/authorize" && request.method === "GET") {
-    response = await handleAuthorizeGet(request, env.DB);
+    response = await handleAuthorizeGet(request, env.DB, nowMs);
   } else if (path === "/oauth/authorize" && request.method === "POST") {
     response = await handleAuthorizePost(request, env.DB, nowMs);
+  } else if (path === "/oauth/link/status" && request.method === "POST") {
+    response = await handleLinkStatus(request, env.DB, nowMs);
   } else if (path === "/oauth/token" && request.method === "POST") {
     response = await handleToken(request, env.DB, nowMs);
   }
@@ -116,6 +120,16 @@ export async function handleRequest(
     response = tokenId
       ? await handleRevokeToken(request, env.DB, tokenId)
       : jsonResponse({ error: "invalid_token_id" }, 400);
+  } else if (path.startsWith("/api/tokens/") && request.method === "PATCH") {
+    const tokenId = safeDecodeURIComponent(path.slice("/api/tokens/".length));
+    response = tokenId
+      ? await handleUpdateToken(request, env.DB, tokenId)
+      : jsonResponse({ error: "invalid_token_id" }, 400);
+  } else if (path.startsWith("/api/links/") && (request.method === "GET" || request.method === "POST")) {
+    const linkId = path.slice("/api/links/".length);
+    response = request.method === "GET"
+      ? await handleGetLink(env.DB, linkId, nowMs)
+      : await handleAnswerLink(request, env.DB, linkId, nowMs);
   } else if (path === "/api/snapshot" && request.method === "DELETE") {
     response = await handleDeleteSnapshot(request, env.DB);
   } else if (path === "/api/channel" && request.method === "DELETE") {

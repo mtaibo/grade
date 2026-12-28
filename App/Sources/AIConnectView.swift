@@ -1,198 +1,427 @@
 import SwiftUI
 
-/// Cuenta → Conectar con IA: the opt-in switch, linking an AI with a six-digit code, personal
-/// tokens for clients without sign-in, and the list of what's connected (each one revocable).
+/// Cuenta → Conectar con IA: what it is and a button to turn it on; then the AIs connected, what
+/// they've changed, and how to connect another.
 struct AIConnectView: View {
     @Environment(AIConnection.self) private var connection
-    @State private var pairing: AIConnection.PairingCode?
-    @State private var newToken: AIConnection.NewToken?
-    @State private var isNamingToken = false
-    @State private var tokenName = ""
-    @State private var isConfirmingOff = false
-    @State private var copied: String?
+
+    var body: some View {
+        Group {
+            if connection.isEnabled {
+                AIConnectionsList()
+            } else {
+                AIIntroduction()
+            }
+        }
+        .navigationTitle("Conectar con IA")
+        .navigationBarTitleDisplayMode(.inline)
+    }
+}
+
+/// What the user agrees to when turning it on, here or from an AI's page.
+enum AIConsent {
+    static let text = "Grade guardará en su servidor una copia de tus asignaturas, notas, anotaciones, fechas y expediente, y la mantendrá al día. Solo la leen las IAs que conectes, y cada una trata esos datos según sus condiciones. Las guías docentes no se incluyen."
+}
+
+// MARK: - Off
+
+private struct AIIntroduction: View {
+    @Environment(AIConnection.self) private var connection
 
     var body: some View {
         List {
             Section {
-                Toggle(isOn: Binding(
-                    get: { connection.isEnabled },
-                    set: { on in
-                        if on {
-                            Task { await connection.enable(); await connection.loadTokens() }
-                        } else {
-                            isConfirmingOff = true
-                        }
+                VStack(spacing: 10) {
+                    Image(systemName: "sparkles")
+                        .font(.system(size: 46))
+                        .foregroundStyle(.tint)
+                        .accessibilityHidden(true)
+                    Text("Tus notas, en tu IA")
+                        .font(.system(.title, design: .rounded, weight: .bold))
+                        .accessibilityAddTraits(.isHeader)
+                    Text("Conecta Claude, ChatGPT o la que uses, y háblale de tus asignaturas.")
+                        .foregroundStyle(.secondary)
+                }
+                .multilineTextAlignment(.center)
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 8)
+                .listRowBackground(Color.clear)
+            }
+
+            Section {
+                feature("Pregúntale", "«¿Qué necesito en el final de Álgebra para aprobar?»", symbol: "text.bubble")
+                feature("Que lo apunte ella", "«He sacado un 7,5 en el control». Tú eliges si puede hacer cambios, y cada uno se puede deshacer.", symbol: "square.and.pencil")
+                feature("Tú tienes el control", "Desconecta una IA cuando quieras. Al desactivarlo se borra la copia del servidor.", symbol: "hand.raised")
+            }
+
+            Section {
+                Button {
+                    Task { await connection.enable() }
+                } label: {
+                    ZStack {
+                        Text("Activar").opacity(connection.isWorking ? 0 : 1)
+                        if connection.isWorking { ProgressView().controlSize(.small) }
                     }
-                )) {
-                    Label("Conectar con IA", systemImage: "sparkles")
+                    .font(.headline)
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 6)
+                }
+                .buttonStyle(.glassProminent)
+                .disabled(connection.isWorking)
+                .listRowBackground(Color.clear)
+                .listRowInsets(EdgeInsets())
+            } footer: {
+                VStack(alignment: .leading, spacing: 8) {
+                    if let error = connection.error {
+                        Text(error).foregroundStyle(.red)
+                    }
+                    Text(AIConsent.text)
+                    Link("Política de privacidad", destination: AccountView.privacyPolicy)
+                        .font(.footnote)
+                }
+                .padding(.top, 8)
+            }
+        }
+    }
+
+    private func feature(_ title: String, _ detail: String, symbol: String) -> some View {
+        AccountRow(title: title, detail: detail, symbol: symbol)
+            .padding(.vertical, 2)
+    }
+}
+
+// MARK: - On
+
+private struct AIConnectionsList: View {
+    @Environment(AIConnection.self) private var connection
+    @State private var isConfirmingOff = false
+
+    private var linked: [AIConnection.Token] { connection.tokens.filter { !$0.isPersonal } }
+
+    var body: some View {
+        List {
+            Section {
+                ForEach(linked) { token in
+                    NavigationLink {
+                        AIPermissionView(tokenID: token.id)
+                    } label: {
+                        AccountRow(title: token.name, detail: token.summary, symbol: "sparkles")
+                    }
+                }
+                NavigationLink {
+                    AIGuideView()
+                } label: {
+                    Label {
+                        Text(linked.isEmpty ? "Conectar una IA" : "Conectar otra IA")
+                    } icon: {
+                        Image(systemName: "plus.circle")
+                            .foregroundStyle(.tint)
+                            .macRowIcon()
+                    }
+                }
+            } header: {
+                Text("Tus IAs")
+            } footer: {
+                if linked.isEmpty, connection.hasLoadedTokens {
+                    Text("Todavía no hay ninguna conectada. Se tarda un minuto.")
+                }
+            }
+
+            Section {
+                NavigationLink {
+                    AIChangesView()
+                } label: {
+                    AccountRow(title: "Cambios", detail: changesDetail, symbol: "clock.arrow.circlepath")
+                }
+            } footer: {
+                Text("Lo que pida una IA entra al abrir Grade, o en unos segundos si ya está abierta.")
+            }
+
+            Section {
+                NavigationLink {
+                    AIAdvancedView()
+                } label: {
+                    AccountRow(title: "Avanzado", detail: "Tokens y copia del servidor", symbol: "gearshape")
+                }
+            }
+
+            Section {
+                Button("Desactivar", role: .destructive) { isConfirmingOff = true }
+                    .disabled(connection.isWorking)
+                    .confirmationDialog("¿Desactivar Conectar con IA?", isPresented: $isConfirmingOff, titleVisibility: .visible) {
+                        Button("Desactivar y borrar la copia", role: .destructive) {
+                            Task { await connection.disable() }
+                        }
+                    } message: {
+                        Text("Se borra la copia del servidor y se desconectan todas las IAs, en todos tus dispositivos. Tus notas en Grade no cambian.")
+                    }
+            } footer: {
+                if let error = connection.error {
+                    Text(error).foregroundStyle(.red)
+                }
+            }
+        }
+        // One just approved shows up once its page finishes, a few seconds later.
+        .task {
+            while !Task.isCancelled {
+                await connection.loadTokens()
+                try? await Task.sleep(for: .seconds(5))
+            }
+        }
+        .refreshable { await connection.loadTokens() }
+    }
+
+    private var changesDetail: String {
+        guard let last = connection.changes.log.first else { return "Aún no ha cambiado nada" }
+        return last.summary
+    }
+}
+
+extension AIConnection.Token {
+    var permission: String { allowsWrite ? "Leer y cambiar" : "Solo leer" }
+
+    var summary: String {
+        guard let lastUsed else { return "\(permission) · sin usar todavía" }
+        return "\(permission) · usada \(lastUsed.formatted(.relative(presentation: .named)))"
+    }
+}
+
+/// «Solo leer» or «Leer y cambiar», the same wherever it's chosen.
+struct AIPermissionPicker: View {
+    @Binding var canWrite: Bool
+
+    var body: some View {
+        Picker("Permiso", selection: $canWrite) {
+            Text("Solo leer").tag(false)
+            Text("Leer y cambiar").tag(true)
+        }
+        .pickerStyle(.segmented)
+        .labelsHidden()
+    }
+
+    static func explanation(_ canWrite: Bool) -> String {
+        canWrite
+            ? "Podrá apuntar notas y fechas, añadir asignaturas y cambiar cómo se evalúan. Todo queda en Cambios y se puede deshacer."
+            : "Verá tus asignaturas, notas, fechas y expediente, sin poder cambiar nada."
+    }
+}
+
+/// One connection: what it may do, and disconnecting it.
+private struct AIPermissionView: View {
+    let tokenID: String
+    @Environment(AIConnection.self) private var connection
+    @Environment(\.dismiss) private var dismiss
+    @State private var isConfirming = false
+
+    var body: some View {
+        List {
+            if let token = connection.tokens.first(where: { $0.id == tokenID }) {
+                Section {
+                    AIPermissionPicker(canWrite: Binding(
+                        get: { token.allowsWrite },
+                        set: { allows in Task { await connection.setAllowsWrite(allows, for: token) } }
+                    ))
+                    .disabled(connection.isWorking)
+                } header: {
+                    Text("Permiso")
+                } footer: {
+                    Text(AIPermissionPicker.explanation(token.allowsWrite) + (token.allowsWrite ? " Si la IA dice que no puede, empieza un chat nuevo." : ""))
+                }
+
+                Section {
+                    LabeledContent("Conectada", value: token.created.formatted(date: .abbreviated, time: .omitted))
+                    LabeledContent("Último uso", value: token.lastUsed?.formatted(.relative(presentation: .named)) ?? "Ninguno")
+                }
+
+                Section {
+                    Button("Desconectar", role: .destructive) { isConfirming = true }
+                        .confirmationDialog("¿Desconectar \(token.name)?", isPresented: $isConfirming, titleVisibility: .visible) {
+                            Button("Desconectar", role: .destructive) {
+                                Task {
+                                    await connection.revoke(token)
+                                    if connection.error == nil { dismiss() }
+                                }
+                            }
+                        } message: {
+                            Text("Dejará de ver tus datos al momento. Lo que ya haya cambiado se queda.")
+                        }
+                } footer: {
+                    if let error = connection.error {
+                        Text(error).foregroundStyle(.red)
+                    }
+                }
+            }
+        }
+        .navigationTitle(connection.tokens.first { $0.id == tokenID }?.name ?? "")
+        .navigationBarTitleDisplayMode(.inline)
+    }
+}
+
+// MARK: - Changes
+
+/// What AIs have changed, newest first, each one undoable.
+private struct AIChangesView: View {
+    @Environment(AIConnection.self) private var connection
+    @State private var conflict: AIChanges.Applied?
+
+    private var days: [(day: Date, changes: [AIChanges.Applied])] {
+        Dictionary(grouping: connection.changes.log) { Calendar.current.startOfDay(for: $0.date) }
+            .sorted { $0.key > $1.key }
+            .map { ($0.key, $0.value) }
+    }
+
+    var body: some View {
+        List {
+            ForEach(days, id: \.day) { day in
+                Section(Self.title(day.day)) {
+                    ForEach(day.changes) { change in
+                        row(change)
+                    }
+                }
+            }
+        }
+        .overlay {
+            if connection.changes.log.isEmpty {
+                ContentUnavailableView(
+                    "Sin cambios", systemImage: "clock.arrow.circlepath",
+                    description: Text("Cuando una IA apunte una nota o cambie una fecha, lo verás aquí y podrás deshacerlo.")
+                )
+            }
+        }
+        .navigationTitle("Cambios")
+        .navigationBarTitleDisplayMode(.inline)
+        .task { await connection.checkForChanges() }
+        .refreshable { await connection.checkForChanges() }
+        .confirmationDialog(
+            "Has editado esta asignatura después",
+            isPresented: Binding(get: { conflict != nil }, set: { if !$0 { conflict = nil } }),
+            titleVisibility: .visible, presenting: conflict
+        ) { change in
+            Button("Deshacer de todos modos", role: .destructive) { undo(change) }
+        } message: { change in
+            Text(change.addedSubject
+                 ? "Se borrará la asignatura con todo lo que le has puesto desde entonces."
+                 : "Volverá a como estaba antes de este cambio, sin lo que has editado desde entonces.")
+        }
+    }
+
+    private static func title(_ day: Date) -> String {
+        let text = day.formatted(.dateTime.weekday(.wide).day().month(.wide))
+        return text.prefix(1).localizedUppercase + text.dropFirst()
+    }
+
+    private func row(_ change: AIChanges.Applied) -> some View {
+        HStack(spacing: 12) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text(change.summary)
+                    .strikethrough(change.isUndone)
+                    .foregroundStyle(change.isUndone ? .secondary : .primary)
+                Text("\(change.clientName) · \(change.date.formatted(date: .omitted, time: .shortened))")
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+            }
+            Spacer(minLength: 0)
+            if change.isUndone {
+                Text("Deshecho")
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+            } else {
+                Button("Deshacer") {
+                    if connection.changes.losesLaterEdits(change) { conflict = change } else { undo(change) }
+                }
+                .buttonStyle(.borderless)
+                .accessibilityLabel("Deshacer: \(change.summary)")
+            }
+        }
+    }
+
+    private func undo(_ change: AIChanges.Applied) {
+        withAnimation { connection.changes.undo(change) }
+    }
+}
+
+private extension AIChanges.Applied {
+    var addedSubject: Bool {
+        undo.contains { if case .removeRecord = $0 { true } else { false } }
+    }
+}
+
+// MARK: - Advanced
+
+/// Personal tokens, for tools that can't sign in, and the state of the copy on the server.
+private struct AIAdvancedView: View {
+    @Environment(AIConnection.self) private var connection
+    @State private var isNaming = false
+    @State private var name = ""
+    @State private var newToken: AIConnection.NewToken?
+
+    private var personal: [AIConnection.Token] { connection.tokens.filter(\.isPersonal) }
+
+    var body: some View {
+        List {
+            Section {
+                ForEach(personal) { token in
+                    NavigationLink {
+                        AIPermissionView(tokenID: token.id)
+                    } label: {
+                        AccountRow(title: token.name, detail: token.summary, symbol: "key")
+                    }
+                }
+                Button("Crear un token") {
+                    name = ""
+                    isNaming = true
                 }
                 .disabled(connection.isWorking)
+                if let newToken {
+                    CopyRow(title: newToken.name, value: newToken.token)
+                }
+            } header: {
+                Text("Tokens personales")
             } footer: {
-                Text("Guarda en el servidor de Grade una copia sincronizada de tus asignaturas, notas, fechas y expediente, para que una IA que tú vincules (Claude, ChatGPT…) pueda consultarlos o proponer cambios si lo permites. Se actualiza sola cuando cambias algo. Al desactivarlo se borra la copia y se desconectan todas las IAs.")
+                Text(newToken == nil
+                     ? "Para programas que no saben iniciar sesión. Se envía como «Authorization: Bearer»."
+                     : "Cópialo ahora: no se vuelve a mostrar. Quien lo tenga puede ver tus notas.")
             }
 
-            if connection.isEnabled {
-                Section {
-                    Toggle(isOn: Binding(
-                        get: { connection.allowsChanges },
-                        set: { allows in Task { await connection.setAllowsChanges(allows) } }
-                    )) {
-                        Label("Permitir cambios", systemImage: "square.and.pencil")
-                    }
-                    ForEach(connection.changes.log.prefix(20)) { change in
-                        HStack(alignment: .firstTextBaseline) {
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text(change.summary)
-                                    .strikethrough(change.isUndone)
-                                    .foregroundStyle(change.isUndone ? .secondary : .primary)
-                                Text("\(change.clientName) · \(change.date.formatted(.relative(presentation: .named)))\(change.isUndone ? " · deshecho" : "")")
-                                    .font(.caption)
-                                    .foregroundStyle(.secondary)
-                            }
-                            Spacer()
-                            if !change.isUndone {
-                                Button("Deshacer") { connection.changes.undo(change) }
-                                    .buttonStyle(.borderless)
-                                    .font(.callout)
-                            }
-                        }
-                    }
-                } header: {
-                    Text("Cambios de la IA")
-                } footer: {
-                    Text(connection.allowsChanges
-                         ? "La IA puede poner notas y fechas, cambiar las notas de una asignatura, añadir asignaturas o cambiar cómo se evalúan. Grade los aplica en cuanto se abre (al momento si ya lo está) y aquí puedes deshacer cada uno."
-                         : "La IA solo puede leer tus datos.")
-                }
-
-                Section {
-                    copyRow(title: "Dirección del conector", value: AIConnection.mcpURL.absoluteString)
-                    if let pairing {
-                        TimelineView(.periodic(from: .now, by: 1)) { context in
-                            let left = Int(pairing.expiresAt.timeIntervalSince(context.date))
-                            if left > 0 {
-                                VStack(alignment: .leading, spacing: 6) {
-                                    Text(Self.formatted(pairing.code))
-                                        .font(.system(size: 40, weight: .bold, design: .rounded))
-                                        .monospacedDigit()
-                                        .textSelection(.enabled)
-                                    Text("Caduca en \(left / 60):\(String(format: "%02d", left % 60))")
-                                        .font(.footnote)
-                                        .foregroundStyle(.secondary)
-                                        .monospacedDigit()
-                                }
-                                .padding(.vertical, 4)
-                            } else {
-                                Text("El código ha caducado. Pide otro.")
-                                    .foregroundStyle(.secondary)
-                            }
-                        }
-                    }
-                    Button(pairing == nil ? "Obtener código de vinculación" : "Obtener otro código") {
-                        Task { pairing = await connection.newPairingCode() }
-                    }
-                    .disabled(connection.isWorking)
-                } header: {
-                    Text("Vincular una IA")
-                } footer: {
-                    Text("En la IA, añade un conector personalizado con esta dirección. Al conectarlo te pedirá un código: pulsa «Obtener código de vinculación» y escríbelo. Vale 5 minutos y una sola vez.")
-                }
-
-                Section {
-                    if connection.tokens.isEmpty {
-                        Text("Ninguna IA conectada todavía.")
-                            .foregroundStyle(.secondary)
-                    }
-                    ForEach(connection.tokens) { token in
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text(token.name)
-                            Group {
-                                let role = token.allowsWrite ? "lectura y escritura" : "solo lectura"
-                                if let used = token.lastUsed {
-                                    Text("\(token.kind == "personal" ? "Token" : "Vinculada") · \(role) · usada \(used, format: .relative(presentation: .named))")
-                                } else {
-                                    Text("\(token.kind == "personal" ? "Token" : "Vinculada") · \(role) · sin usar todavía")
-                                }
-                            }
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                        }
-                        .swipeActions {
-                            Button("Desconectar", role: .destructive) {
-                                Task { await connection.revoke(token) }
-                            }
-                        }
-                        .contextMenu {
-                            Button("Desconectar", systemImage: "xmark.circle", role: .destructive) {
-                                Task { await connection.revoke(token) }
-                            }
-                        }
-                    }
-                } header: {
-                    Text("Conectadas")
-                } footer: {
-                    Text("Desliza (o haz clic secundario) para desconectar una IA.")
-                }
-
-                Section {
-                    Button("Crear token personal") {
-                        tokenName = ""
-                        isNamingToken = true
-                    }
-                    .disabled(connection.isWorking)
-                    if let newToken {
-                        copyRow(title: newToken.name, value: newToken.token)
-                    }
-                } header: {
-                    Text("Avanzado")
-                } footer: {
-                    Text(newToken == nil
-                         ? "Para herramientas que no saben iniciar sesión: usan este token como «Authorization: Bearer». Respeta el ajuste de «Permitir cambios»."
-                         : "Cópialo ahora: no se vuelve a mostrar.")
-                }
-
+            Section {
+                CopyRow(title: "Dirección del servidor", value: AIConnection.mcpURL.absoluteString)
                 if let last = connection.lastPublished {
-                    Section {
-                        LabeledContent("Última actualización") {
-                            Text(last, format: .relative(presentation: .named))
-                        }
-                        Button("Actualizar ahora") {
-                            Task { await connection.publishNow() }
-                        }
-                        .disabled(connection.isWorking)
-                    }
+                    LabeledContent("Copia actualizada", value: last.formatted(.relative(presentation: .named)))
                 }
-            }
-
-            if let error = connection.error {
-                Section {
-                    Text(error)
-                        .foregroundStyle(.red)
+                Button("Actualizar ahora") {
+                    Task { await connection.publishNow() }
+                }
+                .disabled(connection.isWorking)
+            } header: {
+                Text("Servidor")
+            } footer: {
+                if let error = connection.error {
+                    Text(error).foregroundStyle(.red)
+                } else {
+                    Text("Se actualiza sola unos segundos después de cada cambio.")
                 }
             }
         }
-        .navigationTitle("Conectar con IA")
-        .task { await connection.loadTokens() }
-        .refreshable { await connection.loadTokens() }
-        .confirmationDialog("¿Desconectar Grade de las IAs?", isPresented: $isConfirmingOff, titleVisibility: .visible) {
-            Button("Desactivar y borrar la copia", role: .destructive) {
-                pairing = nil
-                newToken = nil
-                Task { await connection.disable() }
-            }
-        } message: {
-            Text("Se borra la copia del servidor y se desconectan todas las IAs, en todos tus dispositivos.")
-        }
-        .alert("Nombre del token", isPresented: $isNamingToken) {
-            TextField("Por ejemplo, Brain", text: $tokenName)
+        .navigationTitle("Avanzado")
+        .navigationBarTitleDisplayMode(.inline)
+        .alert("Nombre del token", isPresented: $isNaming) {
+            TextField("Mi programa", text: $name)
             Button("Crear") {
-                Task { newToken = await connection.createToken(name: tokenName) }
+                Task { newToken = await connection.createToken(name: name.trimmingCharacters(in: .whitespaces)) }
             }
             Button("Cancelar", role: .cancel) {}
         }
     }
+}
 
-    private func copyRow(title: String, value: String) -> some View {
+/// A value to take elsewhere: tapping it copies it.
+struct CopyRow: View {
+    let title: String
+    let value: String
+    @State private var copies = 0
+    @State private var isCopied = false
+
+    var body: some View {
         Button {
             #if os(iOS)
             UIPasteboard.general.string = value
@@ -200,29 +429,36 @@ struct AIConnectView: View {
             NSPasteboard.general.clearContents()
             NSPasteboard.general.setString(value, forType: .string)
             #endif
-            copied = value
+            copies += 1
+            isCopied = true
         } label: {
-            VStack(alignment: .leading, spacing: 2) {
-                Text(title)
-                    .foregroundStyle(.primary)
-                Text(value)
-                    .font(.footnote.monospaced())
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
-                    .truncationMode(.middle)
-                Text(copied == value ? "Copiado" : "Toca para copiar")
-                    .font(.caption)
+            HStack(spacing: 12) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(title)
+                        .foregroundStyle(Color.primary)
+                    Text(value)
+                        .font(.footnote.monospaced())
+                        .foregroundStyle(Color.secondary)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                }
+                Spacer(minLength: 0)
+                Image(systemName: isCopied ? "checkmark" : "document.on.document")
                     .foregroundStyle(.tint)
+                    .contentTransition(.symbolEffect(.replace))
             }
+            .contentShape(.rect)
         }
         #if os(macOS)
         .buttonStyle(.plain)
         #endif
-    }
-
-    private static func formatted(_ code: String) -> String {
-        if code.count == 8 { return "\(code.prefix(4)) \(code.suffix(4))" }
-        if code.count == 6 { return "\(code.prefix(3)) \(code.suffix(3))" }
-        return code
+        .sensoryFeedback(.success, trigger: copies)
+        .accessibilityLabel("Copiar \(title)")
+        .accessibilityValue(isCopied ? "Copiado" : value)
+        .task(id: copies) {
+            guard copies > 0 else { return }
+            try? await Task.sleep(for: .seconds(2))
+            if !Task.isCancelled { isCopied = false }
+        }
     }
 }

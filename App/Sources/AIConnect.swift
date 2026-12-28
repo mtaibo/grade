@@ -2,18 +2,17 @@ import Foundation
 import Observation
 import Security
 
-/// «Conectar con IA»: keeps a read-only copy of the library (`AISnapshot`) on Grade's MCP server
+/// «Conectar con IA»: keeps a copy of the library (`AISnapshot`) on Grade's MCP server
 /// (mcp.grade.migueltaibo.com), so an AI the user links can read subjects, grades, what's needed
-/// to pass, dates and the record. Off until the user turns it on; turning it off deletes the copy
-/// and every link at once.
+/// to pass, dates and the record, and ask for changes if it's allowed to. Off until the user turns
+/// it on; turning it off deletes the copy and every link at once.
 ///
 /// The channel (its id and the token that writes to it) lives in the iCloud Keychain, so every
 /// device signed in to the same Apple ID publishes to the same channel and shows it as on.
 @MainActor @Observable
 final class AIConnection {
-    static let server = URL(string: "https://mcp.grade.migueltaibo.com")!
     /// What the user pastes into the AI as the connector's address.
-    static let mcpURL = server.appending(path: "mcp")
+    static let mcpURL = GradeServer.base.appending(path: "mcp")
 
     struct Token: Identifiable, Decodable, Equatable {
         let id: String
@@ -21,13 +20,34 @@ final class AIConnection {
         /// "oauth" (an AI linked with a code) or "personal" (a token created here).
         let kind: String
         /// "read" or "read write" (nil on older server responses).
-        let scope: String?
+        var scope: String?
         let createdAt: Double
         let lastUsedAt: Double?
 
         var created: Date { Date(timeIntervalSince1970: createdAt / 1000) }
         var lastUsed: Date? { lastUsedAt.map { Date(timeIntervalSince1970: $0 / 1000) } }
         var allowsWrite: Bool { scope?.split(separator: " ").contains("write") ?? true }
+        var isPersonal: Bool { kind == "personal" }
+    }
+
+    /// An AI waiting on its web page for the user's answer, opened here by a `grade://link` link.
+    struct IncomingLink: Identifiable, Equatable {
+        let id: String
+    }
+
+    struct LinkDetails: Decodable, Equatable {
+        let clientName: String
+        /// Where its page goes once approved: "claude.ai".
+        let destination: String
+        /// The number on that page, among others.
+        let choices: [Int]
+        let expiresAt: Double
+
+        var expires: Date { Date(timeIntervalSince1970: expiresAt / 1000) }
+    }
+
+    enum LinkAnswer: Equatable {
+        case connected, wrongNumber, gone, failed(String)
     }
 
     struct PairingCode: Equatable {
@@ -47,8 +67,9 @@ final class AIConnection {
     private(set) var lastPublished: Date?
     private(set) var error: String?
     private(set) var tokens: [Token] = []
-    /// AIs may change Grade, not just read it (shared by every device).
-    private(set) var allowsChanges = true
+    private(set) var hasLoadedTokens = false
+    /// An AI asking to be linked, for the sheet over the app.
+    var incomingLink: IncomingLink?
     /// Applies what AIs asked to change.
     let changes: AIChanges
 
@@ -60,7 +81,6 @@ final class AIConnection {
         self.library = library
         changes = AIChanges(library: library)
         isEnabled = ChannelKeychain.load()?.hasAI ?? false
-        allowsChanges = ChannelKeychain.load()?.allowsAIChanges ?? true
         lastPublished = UserDefaults.standard.object(forKey: "aiLastPublished") as? Date
         changes.onApplied = { [weak self] in
             await self?.publishImmediately()
@@ -98,16 +118,39 @@ final class AIConnection {
             }
             self.isEnabled = false
             self.tokens = []
+            self.hasLoadedTokens = false
             self.lastPublished = nil
             self.lastPublishedData = nil
             UserDefaults.standard.removeObject(forKey: "aiLastPublished")
         }
     }
 
+    /// «Borrar todos los datos»: the copy on the server and the log of changes go too. Without a
+    /// connection it's tried again each time the app opens.
+    func erase() async {
+        changes.forgetAll()
+        guard isEnabled else { return }
+        UserDefaults.standard.set(true, forKey: Self.pendingEraseKey)
+        await finishErasing()
+    }
+
+    private static let pendingEraseKey = "aiPendingErase"
+
+    /// What was left halfway: erasing without a connection, or the first builds' switch.
+    func finishPending() async {
+        await finishErasing()
+        if isEnabled, ChannelKeychain.load()?.allowsAIChanges == false { await loadTokens() }
+    }
+
+    private func finishErasing() async {
+        guard UserDefaults.standard.bool(forKey: Self.pendingEraseKey) else { return }
+        await disable()
+        if !isEnabled { UserDefaults.standard.removeObject(forKey: Self.pendingEraseKey) }
+    }
+
     /// Picks up a channel turned on or off from another device (the iCloud Keychain syncs it).
     func refreshState() {
         let enabled = ChannelKeychain.load()?.hasAI ?? false
-        allowsChanges = ChannelKeychain.load()?.allowsAIChanges ?? true
         if enabled != isEnabled {
             isEnabled = enabled
             if !enabled { tokens = [] }
@@ -157,7 +200,8 @@ final class AIConnection {
 
     private func publish(force: Bool) async throws {
         var snapshot = library.aiSnapshot()
-        snapshot.allowsChanges = allowsChanges
+        // Until `moveOldSwitch` has turned each connection's permission off.
+        if ChannelKeychain.load()?.allowsAIChanges == false { snapshot.allowsChanges = false }
         let data = try AISnapshot.encoder.encode(snapshot)
         // `generatedAt` changes every time: compare without it so an unchanged library isn't resent.
         var still = snapshot
@@ -174,13 +218,6 @@ final class AIConnection {
 
     // MARK: Changes from AIs
 
-    func setAllowsChanges(_ allows: Bool) async {
-        allowsChanges = allows
-        try? ChannelKeychain.update { $0.allowsAIChanges = allows }
-        // The server reads it from the copy: it turns down changes as soon as this arrives.
-        await run { try await self.publish(force: true) }
-    }
-
     /// Applies what AIs asked to change since the last look.
     func checkForChanges() async {
         guard isEnabled else { return }
@@ -189,24 +226,98 @@ final class AIConnection {
 
     // MARK: Links and tokens
 
-    /// A six-digit code the AI's sign-in page asks for, valid for five minutes.
-    func newPairingCode() async -> PairingCode? {
+    /// A code to type on the AI's sign-in page, valid for five minutes.
+    func newPairingCode(canWrite: Bool) async -> PairingCode? {
         var result: PairingCode?
         await run {
             struct Code: Decodable { let code: String; let expiresAt: Double }
-            let code: Code = try await self.request("POST", "/api/pair")
+            let code: Code = try await self.request(
+                "POST", "/api/pair", body: try JSONEncoder().encode(Permission(canWrite: canWrite))
+            )
             result = PairingCode(code: code.code, expiresAt: Date(timeIntervalSince1970: code.expiresAt / 1000))
         }
         return result
     }
 
+    private struct Permission: Encodable { let canWrite: Bool }
+
+    /// Asked for often while its screen is open, so it never shows as work going on.
     func loadTokens() async {
         guard isEnabled else { return }
-        await run {
-            struct List: Decodable { let tokens: [Token] }
-            let list: List = try await self.request("GET", "/api/tokens")
-            self.tokens = list.tokens
+        struct List: Decodable { let tokens: [Token] }
+        do {
+            let list: List = try await request("GET", "/api/tokens")
+            if tokens != list.tokens { tokens = list.tokens }
+            hasLoadedTokens = true
+            try await moveOldSwitch()
+        } catch is CancellationError {
+        } catch let error as URLError where error.code == .cancelled {
+        } catch {
+            self.error = Self.describe(error)
         }
+    }
+
+    /// The first builds had one «Permitir cambios» for every AI: turned off, each one only reads.
+    private func moveOldSwitch() async throws {
+        guard ChannelKeychain.load()?.allowsAIChanges == false else { return }
+        for token in tokens where token.allowsWrite { try await sendPermission(false, for: token) }
+        try ChannelKeychain.update { $0.allowsAIChanges = nil }
+        try await publish(force: true)
+    }
+
+    func setAllowsWrite(_ allows: Bool, for token: Token) async {
+        await run { try await self.sendPermission(allows, for: token) }
+    }
+
+    private func sendPermission(_ allows: Bool, for token: Token) async throws {
+        try await GradeServer.send("PATCH", "/api/tokens/\(token.id)", body: try JSONEncoder().encode(Permission(canWrite: allows)))
+        if let index = tokens.firstIndex(where: { $0.id == token.id }) {
+            tokens[index].scope = allows ? "read write" : "read"
+        }
+    }
+
+    // MARK: Linking from the AI's page
+
+    /// `grade://link?id=…`, from the page's button or its QR code.
+    func open(_ url: URL) {
+        guard url.scheme == "grade", url.host() == "link",
+              let id = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems?.first(where: { $0.name == "id" })?.value,
+              id.wholeMatch(of: /[A-Za-z0-9_-]{16,64}/) != nil else { return }
+        incomingLink = IncomingLink(id: id)
+    }
+
+    /// `nil`: it's been answered or has expired.
+    func details(of link: IncomingLink) async throws -> LinkDetails? {
+        do {
+            return try await GradeServer.request("GET", "/api/links/\(link.id)", authorized: false)
+        } catch AIConnectError.server(404) {
+            return nil
+        }
+    }
+
+    /// Links the AI, turning «Conectar con IA» on first if it was off.
+    func approve(_ link: IncomingLink, number: Int, canWrite: Bool) async -> LinkAnswer {
+        if !isEnabled {
+            await enable()
+            guard isEnabled, error == nil else { return .failed(error ?? "No se pudo activar.") }
+        }
+        struct Answer: Encodable { let approve = true; let number: Int; let canWrite: Bool }
+        do {
+            try await GradeServer.send("POST", "/api/links/\(link.id)", body: try JSONEncoder().encode(Answer(number: number, canWrite: canWrite)))
+            return .connected
+        } catch AIConnectError.server(409) {
+            return .wrongNumber
+        } catch AIConnectError.server(404) {
+            return .gone
+        } catch {
+            return .failed(Self.describe(error))
+        }
+    }
+
+    /// Tells the page not to wait. Without a channel there's no way to: it expires by itself.
+    func refuse(_ link: IncomingLink) async {
+        struct Answer: Encodable { let approve = false }
+        try? await GradeServer.send("POST", "/api/links/\(link.id)", body: try? JSONEncoder().encode(Answer()))
     }
 
     func createToken(name: String, canWrite: Bool = true) async -> NewToken? {
@@ -250,10 +361,10 @@ final class AIConnection {
 
     static func describe(_ error: Error) -> String {
         switch error {
-        case AIConnectError.server(let status): "El servidor respondió con un error (\(status)). Prueba en un rato."
-        case AIConnectError.unauthorized: "La conexión ya no existe. Vuelve a activarla."
+        case AIConnectError.server(let status): "El servidor de Grade ha dado un error (\(status)). Prueba en un rato."
+        case AIConnectError.unauthorized: "Se ha desactivado desde otro dispositivo. Vuelve a activarlo."
         case let error as URLError where error.code == .notConnectedToInternet: "Sin conexión a internet."
-        default: "No se pudo conectar con el servidor."
+        default: "No se ha podido conectar con el servidor de Grade."
         }
     }
 }
@@ -273,7 +384,7 @@ enum ChannelKeychain {
         var ai: Bool?
         /// The subscribable calendars, the same on every device.
         var calendars: [SubscribedCalendar]?
-        /// AIs may change Grade (absent: yes).
+        /// The first builds' switch for every AI; now each has its own permission.
         var allowsAIChanges: Bool?
         /// The single calendar of the first TestFlight builds, moved into `calendars` on load.
         var calendarToken: String?
@@ -348,7 +459,13 @@ enum ChannelKeychain {
 /// Grade's server (mcp.grade.migueltaibo.com): one channel per user, shared by «Conectar con IA»
 /// and the subscribable calendar, with the token that writes to it in the iCloud Keychain.
 enum GradeServer {
-    static let base = URL(string: "https://mcp.grade.migueltaibo.com")!
+    static let base: URL = {
+        #if DEBUG
+        // A local one (`make mcp`): GRADE_SERVER=http://localhost:8787 in the scheme's environment.
+        if let local = ProcessInfo.processInfo.environment["GRADE_SERVER"].flatMap(URL.init(string:)) { return local }
+        #endif
+        return URL(string: "https://mcp.grade.migueltaibo.com")!
+    }()
 
     /// A channel to write to: the one in the keychain, or a new one.
     @discardableResult

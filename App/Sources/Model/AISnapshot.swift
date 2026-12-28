@@ -17,8 +17,10 @@ struct AISnapshot: Codable, Equatable, Sendable {
     var activeScheduleID: UUID?
     var schedules: [Schedule]
     var archives: [ArchiveSummary]
-    /// The user lets AIs change Grade (Conectar con IA → Permitir cambios); `nil` = yes.
+    /// Whether AIs may change Grade at all; `nil` = yes. Each connection has its own permission.
     var allowsChanges: Bool? = nil
+    /// This version has no timetable screen, so AIs aren't offered to change one.
+    var editsSchedule: Bool? = false
     /// IANA time zone identifier of the device that generated this snapshot (e.g. "Europe/Madrid").
     var timeZone: String? = nil
 

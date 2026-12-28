@@ -9,6 +9,7 @@ import type {
 } from "./types.ts";
 
 export interface McpToolAnnotations {
+  title?: string;
   readOnlyHint?: boolean;
   destructiveHint?: boolean;
   idempotentHint?: boolean;
@@ -17,6 +18,7 @@ export interface McpToolAnnotations {
 
 export interface McpToolDefinition {
   name: string;
+  title: string;
   description: string;
   inputSchema: Record<string, unknown>;
   annotations?: McpToolAnnotations;
@@ -37,6 +39,7 @@ const READ_ANNOTATIONS: McpToolAnnotations = {
 export const TOOL_DEFINITIONS: McpToolDefinition[] = [
   {
     name: "list_subjects",
+    title: "List subjects and record",
     description:
       "List subjects (grade range, status, needed average, verdict) plus the overall/per-year academic record (GPA, credits). Filter by year/term or include archived studies.",
     inputSchema: {
@@ -52,6 +55,7 @@ export const TOOL_DEFINITIONS: McpToolDefinition[] = [
   },
   {
     name: "get_subject",
+    title: "Read a subject",
     description:
       "Full details of one subject: evaluation tree with stable node ids (keep ids when editing), entered grades, exam dates, notes, and needed grade.",
     inputSchema: {
@@ -71,6 +75,7 @@ export const TOOL_DEFINITIONS: McpToolDefinition[] = [
   },
   {
     name: "upcoming_dates",
+    title: "See upcoming dates",
     description: "List upcoming (or recent past) exams, quizzes, and assignment deadlines.",
     inputSchema: {
       type: "object",
@@ -86,6 +91,7 @@ export const TOOL_DEFINITIONS: McpToolDefinition[] = [
   },
   {
     name: "get_schedule",
+    title: "Read the class timetable",
     description:
       "Get the class timetable (classes, rooms, times, free days, overrides). Pass 'date' ('YYYY-MM-DD') or 'day' ('hoy'/'today', 'mañana'/'tomorrow', weekday name) to resolve a specific day including free days and overrides.",
     inputSchema: {

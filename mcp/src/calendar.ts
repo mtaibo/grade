@@ -161,6 +161,7 @@ export async function handleDeleteSnapshot(
   const auth = await authenticateWriter(request, db);
   if (!auth) return jsonResponse({ error: "unauthorized" }, 401);
   await db.prepare("DELETE FROM pairing_codes WHERE channel_id = ?").bind(auth.channelId).run();
+  await db.prepare("DELETE FROM link_requests WHERE channel_id = ?").bind(auth.channelId).run();
   await db.prepare("DELETE FROM oauth_codes WHERE channel_id = ?").bind(auth.channelId).run();
   await db.prepare("DELETE FROM oauth_tokens WHERE channel_id = ?").bind(auth.channelId).run();
   await db.prepare("DELETE FROM operations WHERE channel_id = ?").bind(auth.channelId).run();
