@@ -11,8 +11,12 @@ import {
   normalizeEvaluationTreeForNewSubject,
   RECOVERY_SCHEMA,
   WEIGHT_TOLERANCE,
+  numberES,
   type EvaluationPreview,
 } from "./evaluation.ts";
+import { allSubjects, ambiguousSubjects, matchSubjects } from "./lookup.ts";
+import { loadPending, nodes, projectSnapshot, startsWithTerms, type PendingOperation } from "./projection.ts";
+import { instantOfLocal, isoDayOfSnapshotDate, localMinuteString, resolveTimeZone } from "./time.ts";
 import type { McpToolAnnotations, McpToolDefinition, McpToolResult } from "./tools.ts";
 import type { AISnapshot, D1Database, EvaluationNode, ScheduleInfo, SubjectItem } from "./types.ts";
 
@@ -25,6 +29,14 @@ const MAX_PENDING = 100;
 const MAX_COMPLETED_HISTORY = 50;
 const MAX_COMPLETE_BODY_BYTES = 8 * 1024;
 const MAX_SUBJECT_NAME_LENGTH = 160;
+const MAX_NOTES_LENGTH = 5000;
+const OPERATIONS_PER_REQUEST = 50;
+/**
+ * How long the device that's applying changes keeps them to itself after the last one. The others
+ * get its result through iCloud, where the newest edit of a subject wins: applying the next change
+ * on a copy from before would undo the previous one.
+ */
+const LEASE_MS = 45 * 1000;
 const ISO_DAY = /^\d{4}-\d{2}-\d{2}$/;
 const CLOCK = /^([01]?\d|2[0-3]):[0-5]\d$/;
 
@@ -91,7 +103,7 @@ export const WRITE_TOOL_DEFINITIONS: McpToolDefinition[] = [
     name: "set_date",
     title: "Set a date",
     description:
-      "Set or clear a date: the sitting's final exam (omit 'item') or an evaluation item's due/exam date. Local time without timezone: 'YYYY-MM-DDTHH:MM' or 'YYYY-MM-DD'.",
+      "Set or clear a date: the sitting's final exam (omit 'item') or an evaluation item's due/exam date. Local time without timezone: 'YYYY-MM-DDTHH:MM' or 'YYYY-MM-DD'. Moving a date keeps how long it lasts unless 'end' is given.",
     inputSchema: {
       type: "object",
       properties: {
@@ -99,7 +111,7 @@ export const WRITE_TOOL_DEFINITIONS: McpToolDefinition[] = [
         item: { type: "string", description: "Item id or name; omit for the sitting's final exam." },
         sitting: sittingArg,
         date: { type: ["string", "null"], description: "'YYYY-MM-DDTHH:MM', 'YYYY-MM-DD', or null to clear." },
-        end: { type: "string", description: "Optional end 'YYYY-MM-DDTHH:MM' (must be >= date)." },
+        end: { type: ["string", "null"], description: "Optional end 'YYYY-MM-DDTHH:MM' (must be >= date); null for no end." },
       },
       required: ["subject", "date"],
       additionalProperties: false,
@@ -109,7 +121,7 @@ export const WRITE_TOOL_DEFINITIONS: McpToolDefinition[] = [
   {
     name: "set_notes",
     title: "Write subject notes",
-    description: "Replace the free-text notes of a subject.",
+    description: `Replace the free-text notes of a subject (all of them: read them first to add to them; max ${MAX_NOTES_LENGTH} characters).`,
     inputSchema: {
       type: "object",
       properties: { subject: subjectArg, text: { type: "string" } },
@@ -122,13 +134,13 @@ export const WRITE_TOOL_DEFINITIONS: McpToolDefinition[] = [
     name: "add_subject",
     title: "Add a subject",
     description:
-      "Add a subject with either flat 'items' (weights adding up to 100 or 1), a full 'evaluation' tree (same node format as edit_evaluation/get_subject), or neither (single grade).",
+      "Add a subject with either flat 'items' (weights adding up to 100 or 1), a full 'evaluation' tree (same node format as edit_evaluation/get_subject), or neither (a single 100% exam). Put everything known about it in this one call.",
     inputSchema: {
       type: "object",
       properties: {
         name: { type: "string" },
         year: { type: "integer", description: "Course year (1, 2…)." },
-        term: { type: "integer", description: "Degree-wide term (1=Y1T1, 3=Y2T1); omit if year-long." },
+        term: { type: "integer", description: "Term within its year (1, 2…) or degree-wide (with 2 a year, 3=Y2T1); omit if year-long." },
         credits: { type: "number", description: "ECTS credits (default 6)." },
         items: {
           type: "array",
@@ -241,7 +253,7 @@ export const WRITE_TOOL_DEFINITIONS: McpToolDefinition[] = [
   {
     name: "list_changes",
     title: "Check requested changes",
-    description: "List recently queued AI changes and whether Grade has applied them.",
+    description: "List recently queued AI changes and whether Grade has applied them ('pending' until the user opens Grade; 'failed' ones say why).",
     inputSchema: { type: "object", properties: {}, additionalProperties: false },
     annotations: READ_STATUS,
   },
@@ -329,11 +341,8 @@ export async function callWriteTool(
     return error("The user hasn't allowed AIs to change Grade (Cuenta → Conectar con IA).");
   }
 
-  const pendingRow = await db
-    .prepare("SELECT COUNT(*) AS n FROM operations WHERE channel_id = ? AND status = 'pending'")
-    .bind(reader.channelId)
-    .first<{ n: number }>();
-  if ((pendingRow?.n ?? 0) >= MAX_PENDING) {
+  const pending = await loadPending(db, reader.channelId);
+  if (pending.length >= MAX_PENDING) {
     return error("Too many changes are waiting for Grade to apply them. Ask the user to open Grade.");
   }
 
@@ -350,33 +359,55 @@ export async function callWriteTool(
     return error("The user's version of Grade has no class timetable, so it can't be changed.");
   }
 
-  // For schedule mutations, check whether prior pending schedule edits exist before strict snapshot lookup.
-  let hasPendingScheduleOps = false;
-  if (opTool === "change_class" || opTool === "remove_class") {
-    const row = await db
-      .prepare(
-        "SELECT 1 AS x FROM operations WHERE channel_id = ? AND status = 'pending' AND tool IN ('set_schedule', 'add_class') LIMIT 1",
-      )
-      .bind(reader.channelId)
-      .first<{ x: number }>();
-    hasPendingScheduleOps = Boolean(row);
-  }
+  // Timetable edits, only in older versions, still go by the published copy.
+  const isSchedule = SCHEDULE_OPERATIONS.has(opTool);
+  const hasPendingScheduleOps = pending.some((p) => p.tool === "set_schedule" || p.tool === "add_class");
+  const projection = projectSnapshot(snapshot, pending);
 
   let checked: { args: Record<string, unknown>; summary: string; preview?: EvaluationPreview };
   try {
-    checked = check(opTool, opArgs, snapshot, { hasPendingScheduleOps });
+    checked = check(opTool, opArgs, isSchedule ? snapshot : projection.snapshot, {
+      hasPendingScheduleOps,
+      queuedSubjects: projection.queuedSubjects,
+    });
   } catch (e) {
-    return error(await explainMissingSchedule((e as Error).message, db, reader.channelId));
+    const message = explainMissingSchedule((e as Error).message, pending);
+    return error(
+      projection.changedSubjects.size
+        ? `${message} (Changes still waiting for Grade already count here: see list_changes.)`
+        : message,
+    );
   }
 
-  if (opArgs.dry_run === true && checked.preview) {
+  // Older versions give a new subject an id of their own, so nothing can point at it beforehand.
+  if (snapshot.chainsChanges !== true && projection.queuedSubjects.has(String(checked.args.subjectID ?? "").toLowerCase())) {
+    return error(
+      "That subject is queued to be added and exists only once Grade applies it (when the user opens Grade; see list_changes). " +
+        "It can't be changed before that: don't retry now, ask the user to open Grade, then make this change.",
+    );
+  }
+
+  if (opArgs.dry_run === true) {
+    return {
+      content: [{
+        type: "text",
+        text: JSON.stringify({ dryRun: true, change: checked.summary, ...checked.preview }),
+      }],
+    };
+  }
+
+  // Asked for again right away (a retry, two calls at once): it's the same change.
+  const last = pending.at(-1);
+  if (last && last.tool === opTool && JSON.stringify(last.args) === JSON.stringify(checked.args)) {
     return {
       content: [{
         type: "text",
         text: JSON.stringify({
-          dryRun: true,
-          change: checked.summary,
-          ...checked.preview,
+          queued: true,
+          alreadyQueued: true,
+          id: last.id,
+          change: last.summary,
+          note: "This same change was already waiting, so it hasn't been queued twice. Don't send it again.",
         }),
       }],
     };
@@ -393,7 +424,7 @@ export async function callWriteTool(
     queued: true,
     id,
     change: checked.summary,
-    note: "Grade applies it the next time it runs on the user's iPhone or Mac (within seconds if it's open), and the user can undo it there. Check with list_changes.",
+    note: "Grade applies it the next time it runs on the user's iPhone or Mac (within seconds if it's open), and the user can undo it there. Changes that build on this one can be sent now, without waiting. Check with list_changes.",
   };
   if (checked.preview?.lostGrades.length) {
     responsePayload.lostGrades = checked.preview.lostGrades;
@@ -456,14 +487,20 @@ function check(
   name: string,
   args: Record<string, unknown>,
   snapshot: AISnapshot,
-  ctx: { hasPendingScheduleOps: boolean },
+  ctx: { hasPendingScheduleOps: boolean; queuedSubjects: Set<string> },
 ): { args: Record<string, unknown>; summary: string; preview?: EvaluationPreview } {
   switch (name) {
     case "set_grade": {
       const subject = findSubject(snapshot, args.subject);
       const sitting = sittingOf(args.sitting);
       const item = findGradableItem(subject, sitting, args.item);
+      if (item.grade?.locked) {
+        throw new Error(`'${item.name}' can't be retaken: in the extraordinary sitting it keeps its ordinary grade. Change it there (sitting: 'ordinary').`);
+      }
       const value = args.value;
+      if (value === null && item.grade?.carriedOver) {
+        throw new Error(`'${item.name}' has no grade of its own in the extraordinary sitting: it shows the ordinary one. Clear that one (sitting: 'ordinary').`);
+      }
       if (value !== null && (typeof value !== "number" || !Number.isFinite(value) || value < 0)) {
         throw new Error("'value' must be a number ≥ 0, or null to clear the grade.");
       }
@@ -484,14 +521,16 @@ function check(
     case "set_date": {
       const subject = findSubject(snapshot, args.subject);
       const sitting = sittingOf(args.sitting);
+      if (sitting === "extraordinary" && !subject.extraordinary) throw new Error(`${subject.name} has no extraordinary sitting.`);
+      const timeZone = resolveTimeZone(snapshot.timeZone);
       const rawItem = args.item === undefined || args.item === null ? null : findGradeItem(subject, sitting, args.item);
       // A final exam's date lives on the sitting (`ordinaryExamDate`/`extraordinaryExamDate`),
       // not on the grade leaf, so route final-exam leaf targets to the sitting exam date.
       const item = rawItem?.isFinalExam ? null : rawItem;
-      const date = args.date === null ? null : localDateTimeOf(args.date, "date");
-      const end = date === null || args.end === undefined || args.end === null
+      const date = args.date === null ? null : localDateTimeOf(args.date, "date", timeZone);
+      let end = date === null || args.end === undefined || args.end === null
         ? null
-        : localDateTimeOf(args.end, "end");
+        : localDateTimeOf(args.end, "end", timeZone);
       if (date !== null && end !== null) {
         const normStart = date.includes("T") ? date : `${date}T09:00`;
         const normEnd = end.includes("T") ? end : `${end}T09:00`;
@@ -499,18 +538,28 @@ function check(
           throw new Error(`'end' (${end}) must be on or after 'date' (${date}).`);
         }
       }
+      if (date !== null && args.end === undefined) {
+        // Moved without saying when it ends: it lasts the same, as when it's moved by hand.
+        const info = sitting === "extraordinary" ? subject.extraordinary : subject.ordinary;
+        const [from, to] = item && !item.isFinalExam ? [item.date, item.endDate] : [info?.examDate, info?.examEndDate];
+        const length = from && to ? Date.parse(to) - Date.parse(from) : 0;
+        if (length > 0) end = localMinuteString(new Date(instantOfLocal(date, timeZone).getTime() + length), timeZone);
+      }
       const what = item ? item.name : `examen (${sitting === "ordinary" ? "ordinaria" : "extraordinaria"})`;
       return {
         args: { subjectID: subject.id, item: item?.name ?? null, sitting, date, end },
         summary: date === null
           ? `${subject.name}: quitar la fecha de ${what}`
-          : `${subject.name}: ${what} el ${dateES(date)}`,
+          : `${subject.name}: ${what} el ${dateRangeES(date, end)}`,
       };
     }
     case "set_notes": {
       const subject = findSubject(snapshot, args.subject);
       if (typeof args.text !== "string") throw new Error("'text' must be a string.");
-      return { args: { subjectID: subject.id, text: args.text.slice(0, 5000) }, summary: `${subject.name}: cambiar las anotaciones` };
+      if (args.text.length > MAX_NOTES_LENGTH) {
+        throw new Error(`The notes are ${args.text.length} characters long, and the most is ${MAX_NOTES_LENGTH}. Shorten them.`);
+      }
+      return { args: { subjectID: subject.id, text: args.text }, summary: `${subject.name}: cambiar las anotaciones` };
     }
     case "add_subject": {
       const name = typeof args.name === "string" ? args.name.trim().slice(0, MAX_SUBJECT_NAME_LENGTH) : "";
@@ -518,31 +567,39 @@ function check(
       if (!Number.isInteger(args.year) || (args.year as number) < 1 || (args.year as number) > 20) {
         throw new Error("'year' must be an integer between 1 and 20.");
       }
-      if (args.term !== undefined && (!Number.isInteger(args.term) || (args.term as number) < 1 || (args.term as number) > 40)) {
-        throw new Error("'term' must be an integer between 1 and 40.");
-      }
+      const term = args.term === undefined || args.term === null
+        ? null
+        : degreeWideTerm(args.term, args.year as number, snapshot.study.termsPerYear);
       const credits = args.credits === undefined ? 6 : args.credits;
       if (typeof credits !== "number" || !Number.isFinite(credits) || !(credits > 0) || credits > 1000) {
         throw new Error("'credits' must be a positive number (<= 1000).");
       }
-      const exists = snapshot.courses.some((c) => c.subjects.some((s) => fold(s.name) === fold(name)));
-      if (exists) throw new Error(`There is already a subject called '${name}'.`);
+      const existing = allSubjects(snapshot).find((s) => fold(s.name.trim()) === fold(name));
+      if (existing) {
+        throw new Error(
+          ctx.queuedSubjects.has(existing.id.toLowerCase())
+            ? `'${name}' is already queued: Grade adds it when the user opens it (see list_changes). Don't add it again.`
+            : `There is already a subject called '${name}'.`,
+        );
+      }
       if (args.evaluation !== undefined && args.items !== undefined) {
         throw new Error("Pass either 'evaluation' (full tree) or 'items' (flat list), not both.");
       }
       if (args.evaluation !== undefined) {
         const evaluation = normalizeEvaluationTreeForNewSubject(args.evaluation);
         return {
-          args: { name, year: args.year, term: args.term ?? null, credits, evaluation },
+          args: { name, year: args.year, term, credits, evaluation },
           summary: `Nueva asignatura: ${name} (${args.year}º, evaluación completa)`,
         };
       }
-      const items = Array.isArray(args.items) ? (args.items as Array<Record<string, unknown>>) : [];
+      if (args.items !== undefined && args.items !== null && !Array.isArray(args.items)) throw new Error("'items' must be an array.");
+      const items = (args.items ?? []) as Array<Record<string, unknown>>;
       if (items.length > 50) throw new Error("Too many items (max 50).");
       let total = 0;
       const seenItemNames = new Set<string>();
       for (const item of items) {
-        const itemName = typeof item.name === "string" ? item.name.trim() : "";
+        if (!item || typeof item !== "object") throw new Error("Every item must be an object with 'name' and 'weight'.");
+        const itemName = itemNameOf(item);
         if (!itemName) throw new Error("Every item needs a name.");
         const key = fold(itemName);
         if (seenItemNames.has(key)) {
@@ -552,26 +609,30 @@ function check(
         if (typeof item.weight !== "number" || !Number.isFinite(item.weight) || !(item.weight > 0)) {
           throw new Error(`Item '${itemName}' needs a positive weight.`);
         }
+        if (item.kind !== undefined && item.kind !== null && !["exam", "quiz", "work", "other"].includes(item.kind as string)) {
+          throw new Error(`The kind of '${itemName}' must be one of: exam, quiz, work, other.`);
+        }
         total += item.weight;
       }
       const scale = total > 1.5 ? 100 : 1;
       if (items.length && Math.abs(total - scale) > WEIGHT_TOLERANCE * scale) {
         throw new Error(`The weights add up to ${total}, not ${scale === 100 ? "100" : "1"}.`);
       }
+      let parts: Array<Record<string, unknown>> = items.map((i) => ({
+        name: itemNameOf(i),
+        weight: (i.weight as number) / scale,
+        kind: typeof i.kind === "string" ? i.kind : null,
+        finalExam: i.final_exam === true,
+      }));
+      if (snapshot.chainsChanges === true) {
+        // Spelled out, so its exam has an id from the start. A year at school has a grade per term
+        // instead, which the app makes.
+        if (!parts.length && !startsWithTerms(snapshot, term)) parts = [{ name: "Examen", weight: 1, kind: null, finalExam: true }];
+        parts = parts.map((part) => ({ id: randomUUID().toUpperCase(), ...part }));
+      }
       return {
-        args: {
-          name,
-          year: args.year,
-          term: args.term ?? null,
-          credits,
-          items: items.map((i) => ({
-            name: String(i.name).trim().slice(0, MAX_SUBJECT_NAME_LENGTH),
-            weight: (i.weight as number) / scale,
-            kind: typeof i.kind === "string" ? i.kind : null,
-            finalExam: i.final_exam === true,
-          })),
-        },
-        summary: `Nueva asignatura: ${name} (${args.year}º${items.length ? `, ${items.length} partes` : ""})`,
+        args: { name, year: args.year, term, credits, items: parts },
+        summary: `Nueva asignatura: ${name} (${args.year}º${items.length ? `, ${items.length} ${items.length === 1 ? "parte" : "partes"}` : ""})`,
       };
     }
     case "update_item": {
@@ -621,8 +682,8 @@ function check(
       } else if (name === null && startDate === null && endDate === null && freeDays === null) {
         throw new Error("Give at least one of 'name', 'start_date', 'end_date', or 'free_days'.");
       }
-      const effectiveStart = startDate ?? (target ? snapshotDayOf(target.startDate, snapshot.timeZone) : null);
-      const effectiveEnd = endDate ?? (target ? snapshotDayOf(target.endDate, snapshot.timeZone) : null);
+      const effectiveStart = startDate ?? (target ? isoDayOfSnapshotDate(target.startDate, resolveTimeZone(snapshot.timeZone)) : null);
+      const effectiveEnd = endDate ?? (target ? isoDayOfSnapshotDate(target.endDate, resolveTimeZone(snapshot.timeZone)) : null);
       if (effectiveStart && effectiveEnd && effectiveEnd < effectiveStart) {
         throw new Error(`'end_date' (${effectiveEnd}) must be on or after 'start_date' (${effectiveStart}).`);
       }
@@ -695,10 +756,10 @@ function check(
       // Validate target class against snapshot unless pending schedule ops might have just added it.
       if (!ctx.hasPendingScheduleOps) {
         const schedules = snapshot.schedules ?? [];
-        const tz = snapshot.timeZone;
+        const tz = resolveTimeZone(snapshot.timeZone);
         const covering = schedules.find((s) => {
-          const s0 = snapshotDayOf(s.startDate, tz);
-          const s1 = snapshotDayOf(s.endDate, tz);
+          const s0 = isoDayOfSnapshotDate(s.startDate, tz);
+          const s1 = isoDayOfSnapshotDate(s.endDate, tz);
           return s0 && s1 && day >= s0 && day <= s1;
         });
         if (!covering) {
@@ -708,8 +769,8 @@ function check(
         const matches = covering.classes.filter((c) => {
           const subjectMatches = subject ? c.subjectID === subject.id || fold(c.title) === fold(subject.name) : fold(c.title) === fold(title);
           if (!subjectMatches || c.weekday !== wd) return false;
-          const cFrom = c.from ? snapshotDayOf(c.from, tz) : null;
-          const cUntil = c.until ? snapshotDayOf(c.until, tz) : null;
+          const cFrom = c.from ? isoDayOfSnapshotDate(c.from, tz) : null;
+          const cUntil = c.until ? isoDayOfSnapshotDate(c.until, tz) : null;
           if (cFrom && day < cFrom) return false;
           if (cUntil && day > cUntil) return false;
           if (labelFilter && fold(c.label) !== fold(labelFilter)) return false;
@@ -800,32 +861,39 @@ function check(
   throw new Error(`Unknown tool: ${name}`);
 }
 
-function allSubjects(snapshot: AISnapshot): SubjectItem[] {
-  return snapshot.courses.flatMap((c) => c.subjects);
+function itemNameOf(item: Record<string, unknown>): string {
+  return typeof item.name === "string" ? item.name.trim().slice(0, MAX_SUBJECT_NAME_LENGTH) : "";
+}
+
+/** The app counts terms along the whole degree; people say "second year, first term". */
+function degreeWideTerm(raw: unknown, year: number, termsPerYear: number): number {
+  const count = Math.max(termsPerYear || 1, 1);
+  const first = (year - 1) * count + 1;
+  const last = year * count;
+  if (typeof raw === "number" && Number.isInteger(raw)) {
+    if (raw >= first && raw <= last) return raw;
+    if (raw >= 1 && raw <= count) return first + raw - 1;
+  }
+  throw new Error(
+    `'term' must be 1 to ${count} (within year ${year})${year > 1 ? `, or ${first} to ${last} counting from the start of the degree` : ""}; omit it if it lasts the whole year.`,
+  );
 }
 
 function trySubject(snapshot: AISnapshot, query: unknown): SubjectItem | undefined {
-  if (typeof query !== "string" || !query.trim()) return undefined;
-  const subjects = allSubjects(snapshot);
-  const q = fold(query.trim());
-  return subjects.find((s) => s.id.toLowerCase() === q)
-    ?? subjects.find((s) => fold(s.name) === q)
-    ?? (() => {
-      const partial = subjects.filter((s) => fold(s.name).includes(q));
-      return partial.length === 1 ? partial[0] : undefined;
-    })();
+  const matches = matchSubjects(allSubjects(snapshot), query);
+  return matches.length === 1 ? matches[0] : undefined;
 }
 
 function findSubject(snapshot: AISnapshot, query: unknown): SubjectItem {
-  const subject = trySubject(snapshot, query);
-  if (!subject) {
-    throw new Error(`No subject matches '${String(query)}'. Subjects: ${allSubjects(snapshot).map((s) => s.name).join(", ")}.`);
-  }
-  return subject;
+  const subjects = allSubjects(snapshot);
+  const matches = matchSubjects(subjects, query);
+  if (matches.length === 1) return matches[0];
+  if (matches.length > 1) throw new Error(ambiguousSubjects(query, matches));
+  throw new Error(`No subject matches '${String(query)}'. Subjects: ${subjects.map((s) => s.name).join(", ")}.`);
 }
 
 function sittingOf(value: unknown): "ordinary" | "extraordinary" {
-  if (value === undefined || value === "ordinary") return "ordinary";
+  if (value === undefined || value === null || value === "ordinary") return "ordinary";
   if (value === "extraordinary") return "extraordinary";
   throw new Error("'sitting' must be 'ordinary' or 'extraordinary'.");
 }
@@ -861,16 +929,22 @@ function pickLeaf(
   const items = collector(tree);
   const raw = typeof query === "string" ? query.trim() : "";
   const q = fold(raw);
-  const item = (raw ? items.find((i) => i.id && i.id.toLowerCase() === raw.toLowerCase()) : undefined)
-    ?? items.find((i) => fold(i.name) === q)
-    ?? (() => {
-      const partial = items.filter((i) => fold(i.name).includes(q));
-      return q && partial.length === 1 ? partial[0] : undefined;
-    })();
-  if (!item) {
-    throw new Error(`${subject.name} has no item '${String(query)}'. Items: ${items.map((i) => i.name).join(", ")}.`);
+  const named = items.map((i) => i.name).join(", ");
+  if (!raw) throw new Error(`'item' is required. Items: ${named}.`);
+  // The same name twice is the same note, shared by two schemes.
+  const item = items.find((i) => i.id && i.id.toLowerCase() === raw.toLowerCase()) ?? items.find((i) => fold(i.name) === q);
+  if (item) return item;
+  const partial = items.filter((i) => fold(i.name).includes(q));
+  const names = [...new Set(partial.map((i) => i.name))];
+  if (names.length === 1) return partial[0];
+  if (names.length > 1) {
+    throw new Error(`Several items of ${subject.name} match '${raw}': ${names.join(", ")}. Pass the whole name or the id.`);
   }
-  return item;
+  const group = nodes(tree).find((n) => n.id?.toLowerCase() === raw.toLowerCase() || fold(n.name) === q);
+  if (group) {
+    throw new Error(`'${group.name}' is a ${group.kind}: its result comes from its own items. Items of ${subject.name}: ${named}.`);
+  }
+  throw new Error(`${subject.name} has no item '${raw}'. Items: ${named}.`);
 }
 
 const WEEKDAYS_ES = ["domingo", "lunes", "martes", "miércoles", "jueves", "viernes", "sábado"];
@@ -906,23 +980,22 @@ function isoDayOf(value: unknown, field: string): string {
   return text;
 }
 
-/** Validates 'YYYY-MM-DD' or 'YYYY-MM-DDTHH:MM' as a real calendar date + valid 24h clock. */
-function localDateTimeOf(value: unknown, field: string): string {
-  if (typeof value !== "string") {
-    throw new Error(`'${field}' must be 'YYYY-MM-DDTHH:MM' or 'YYYY-MM-DD' (local time, no timezone), or null.`);
-  }
+/** Validates 'YYYY-MM-DD' or 'YYYY-MM-DDTHH:MM' as a real date; one with an offset, as the reads give it, becomes local. */
+function localDateTimeOf(value: unknown, field: string, timeZone: string): string {
+  const expected = `'${field}' must be 'YYYY-MM-DDTHH:MM' or 'YYYY-MM-DD' (the user's local time)`;
+  if (typeof value !== "string") throw new Error(`${expected}, or null.`);
   const text = value.trim();
-  const parts = text.split("T");
-  if (parts.length !== 1 && parts.length !== 2) {
-    throw new Error(`'${field}' must be 'YYYY-MM-DDTHH:MM' or 'YYYY-MM-DD' (local time, no timezone).`);
-  }
-  const day = isoDayOf(parts[0], field);
-  if (parts.length === 1) return day;
-  const clockMatch = /^([01]\d|2[0-3]):([0-5]\d)$/.exec(parts[1]);
-  if (!clockMatch) {
-    throw new Error(`'${field}' has an invalid time '${parts[1]}' (expected 24h 'HH:MM').`);
-  }
-  return `${day}T${clockMatch[1]}:${clockMatch[2]}`;
+  if (ISO_DAY.test(text)) return isoDayOf(text, field);
+  const match = /^(\d{4}-\d{2}-\d{2})[T ](\d{2}:\d{2})(?::\d{2}(?:\.\d+)?)?(Z|[+-]\d{2}:?\d{2})?$/i.exec(text);
+  if (!match) throw new Error(`${expected}.`);
+  const day = isoDayOf(match[1], field);
+  if (!CLOCK.test(match[2])) throw new Error(`'${field}' has an invalid time '${match[2]}' (expected 24h 'HH:MM').`);
+  const local = `${day}T${match[2]}`;
+  if (!match[3]) return local;
+  const offset = match[3].toUpperCase().replace(/^([+-]\d{2})(\d{2})$/, "$1:$2");
+  const instant = Date.parse(`${local}:00${offset}`);
+  if (Number.isNaN(instant)) throw new Error(`${expected}.`);
+  return localMinuteString(new Date(instant), timeZone);
 }
 
 function isoDayWeekday(isoDay: string): number {
@@ -930,53 +1003,17 @@ function isoDayWeekday(isoDay: string): number {
   return new Date(Date.UTC(y, m - 1, d)).getUTCDay() + 1;
 }
 
-function snapshotDayOf(raw: string | null | undefined, timeZone?: string | null): string | null {
-  if (!raw) return null;
-  const trimmed = raw.trim();
-  if (ISO_DAY.test(trimmed)) return trimmed;
-  const ts = Date.parse(trimmed);
-  if (Number.isNaN(ts)) return null;
-  let tz = "UTC";
-  if (timeZone) {
-    try {
-      Intl.DateTimeFormat("en-CA", { timeZone });
-      tz = timeZone;
-    } catch {
-      tz = "UTC";
-    }
-  }
-  const parts = new Intl.DateTimeFormat("en-CA", {
-    timeZone: tz,
-    year: "numeric",
-    month: "2-digit",
-    day: "2-digit",
-  }).formatToParts(new Date(ts));
-  const y = parts.find((p) => p.type === "year")?.value;
-  const m = parts.find((p) => p.type === "month")?.value;
-  const d = parts.find((p) => p.type === "day")?.value;
-  return y && m && d ? `${y}-${m}-${d}` : null;
-}
-
 /**
  * A timetable created through the queue only exists once the app applies it, so classes aimed at it
  * fail until then. AIs kept retrying the same call (16 times in a row once): say why, and what to do.
  */
-async function explainMissingSchedule(message: string, db: D1Database, channelId: string): Promise<string> {
+function explainMissingSchedule(message: string, pending: PendingOperation[]): string {
   const missing = /^Schedule '(.+)' not found\./.exec(message);
   if (!missing) return message;
-  const { results } = await db
-    .prepare("SELECT args_json FROM operations WHERE channel_id = ? AND status = 'pending' AND tool = 'set_schedule'")
-    .bind(channelId)
-    .all<{ args_json: string }>();
   const wanted = fold(missing[1]);
-  const queued = results.some((r) => {
-    try {
-      const a = JSON.parse(r.args_json) as { create?: boolean; name?: string | null };
-      return a.create === true && typeof a.name === "string" && fold(a.name) === wanted;
-    } catch {
-      return false;
-    }
-  });
+  const queued = pending.some(
+    ({ tool, args }) => tool === "set_schedule" && args.create === true && typeof args.name === "string" && fold(args.name) === wanted,
+  );
   if (queued) {
     return `${message} The timetable '${missing[1]}' is queued to be created and exists only once the Grade app applies it ` +
       "(when the user opens Grade; see list_changes). Its classes can't be added before that: don't retry now, " +
@@ -1008,16 +1045,19 @@ function resolveSchedule(snapshot: AISnapshot, query: unknown, allowEmpty: boole
   return schedules.find((s) => s.id === snapshot.activeScheduleID) ?? schedules[0];
 }
 
-/** 8.5 as the user writes it: "8,5". */
-function numberES(value: number): string {
-  return String(value).replace(".", ",");
-}
-
 /** "2027-01-20T10:00" as the user reads it: "20/01/2027 a las 10:00". */
 function dateES(date: string): string {
   const [day, time] = date.split("T");
   const text = day.split("-").reverse().join("/");
   return time ? `${text} a las ${time}` : text;
+}
+
+function dateRangeES(date: string, end: string | null): string {
+  if (!end) return dateES(date);
+  const [day, time] = date.split("T");
+  const [endDay, endTime] = end.split("T");
+  if (day === endDay && time && endTime) return `${dateES(day)} de ${time} a ${endTime}`;
+  return `${dateES(date)} hasta el ${dateES(end)}`;
 }
 
 function error(message: string): McpToolResult {
@@ -1026,26 +1066,36 @@ function error(message: string): McpToolResult {
 
 // MARK: - The app's side
 
-/** GET /api/operations: what's waiting, oldest first. */
-export async function handleListOperations(request: Request, db: D1Database): Promise<Response> {
+/** GET /api/operations: what's waiting, oldest first, to one device at a time. */
+export async function handleListOperations(request: Request, db: D1Database, nowMs = Date.now()): Promise<Response> {
   const auth = await authenticateWriter(request, db);
   if (!auth) return jsonResponse({ error: "unauthorized" }, 401);
-  const { results } = await db
-    .prepare(
-      "SELECT id, tool, args_json, summary, client_name, created_at FROM operations WHERE channel_id = ? AND status = 'pending' ORDER BY created_at ASC, rowid ASC LIMIT 50",
-    )
-    .bind(auth.channelId)
-    .all<{ id: string; tool: string; args_json: string; summary: string; client_name: string; created_at: number }>();
+  const pending = await loadPending(db, auth.channelId);
+  // Looking and finding nothing doesn't take the turn.
+  if (!pending.length || !(await takeTurn(db, auth.channelId, deviceOf(request), nowMs))) {
+    return jsonResponse({ operations: [] });
+  }
   return jsonResponse({
-    operations: results.map((r) => ({
-      id: r.id,
-      tool: r.tool,
-      args: JSON.parse(r.args_json),
-      summary: r.summary,
-      clientName: r.client_name,
-      createdAt: r.created_at,
+    operations: pending.slice(0, OPERATIONS_PER_REQUEST).map(({ id, tool, args, summary, clientName, createdAt }) => ({
+      id, tool, args, summary, clientName, createdAt,
     })),
   });
+}
+
+/** Versions that don't say which device they are share one turn. */
+function deviceOf(request: Request): string {
+  return (request.headers.get("X-Grade-Device") ?? "").trim().slice(0, 64) || "unknown";
+}
+
+async function takeTurn(db: D1Database, channelId: string, device: string, nowMs: number): Promise<boolean> {
+  const res = await db
+    .prepare(
+      `UPDATE channels SET ops_device = ?, ops_lease_until = ?
+       WHERE id = ? AND (ops_device IS NULL OR ops_device = ? OR ops_lease_until IS NULL OR ops_lease_until <= ?)`,
+    )
+    .bind(device, nowMs + LEASE_MS, channelId, device, nowMs)
+    .run();
+  return (res.meta.changes ?? 0) === 1;
 }
 
 /** POST /api/operations/<id>: the app says whether it went in (idempotent + prunes old history). */
@@ -1087,6 +1137,12 @@ export async function handleCompleteOperation(
     if (!existing) return jsonResponse({ error: "not_found" }, 404);
     return jsonResponse({ ok: true, status: existing.status });
   }
+
+  // What it's just applied still has to reach the other devices.
+  await db
+    .prepare("UPDATE channels SET ops_lease_until = ? WHERE id = ? AND ops_device = ?")
+    .bind(nowMs + LEASE_MS, auth.channelId, deviceOf(request))
+    .run();
 
   // Keep at most MAX_COMPLETED_HISTORY completed rows per channel so D1 never grows unbounded.
   await db

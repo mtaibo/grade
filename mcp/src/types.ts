@@ -29,6 +29,8 @@ export interface AISnapshot {
   allowsChanges?: boolean;
   /** The app has a timetable screen; absent in versions that all do. */
   editsSchedule?: boolean | null;
+  /** The app gives a subject an AI adds the id of its change, so later changes can point at it. */
+  chainsChanges?: boolean | null;
   /** IANA time zone identifier of the device that generated this snapshot (e.g. "Europe/Madrid"). */
   timeZone?: string | null;
 }
@@ -90,6 +92,8 @@ export interface SubjectItem {
   activeSession: "ordinary" | "extraordinary";
   ordinary: SittingInfo;
   extraordinary?: SittingInfo | null;
+  /** The extraordinary sitting has its own tree (absent in older versions). */
+  hasOwnExtraordinary?: boolean | null;
 }
 
 export interface SittingInfo {

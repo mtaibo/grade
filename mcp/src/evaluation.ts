@@ -1,4 +1,5 @@
-import { fold } from "./crypto.ts";
+import { fold, randomUUID } from "./crypto.ts";
+import { keptByName, uuidOf } from "./projection.ts";
 import type { EvaluationNode, SubjectItem } from "./types.ts";
 
 // Validation, normalization, and dry-run preview for editing a subject's evaluation tree
@@ -9,6 +10,7 @@ export const WEIGHT_TOLERANCE = 0.005; // 0.5%: accepts rounding like 3 × 0.333
 const MAX_TREE_DEPTH = 12;
 const MAX_TREE_NODES = 200;
 const MAX_NAME_LENGTH = 160;
+const RECOVERABLE_KINDS = new Set<string>(["grade", "group", "formula"]);
 
 export interface MinimumSpec {
   threshold: number;
@@ -200,7 +202,7 @@ export function checkUpdateItem(
       throw new Error("'scale_max' must be a positive number.");
     }
     updateSpec.scaleMax = args.scale_max;
-    changesDesc.push(`escala /${args.scale_max}`);
+    changesDesc.push(`escala /${numberES(args.scale_max)}`);
   }
 
   // Category & final_exam
@@ -210,7 +212,7 @@ export function checkUpdateItem(
     }
     const cat = parseCategory(args.category);
     updateSpec.category = cat;
-    changesDesc.push(`tipo ${cat}`);
+    changesDesc.push(`tipo ${CATEGORY_ES[cat]}`);
   }
   if (hasFinalExam) {
     if (target.kind !== "grade") {
@@ -237,7 +239,7 @@ export function checkUpdateItem(
       }
     }
     updateSpec.combination = combo;
-    changesDesc.push(`combinación ${combo}`);
+    changesDesc.push(`combinación: ${combinationES(combo)}`);
   }
 
   // Expression (formulas only)
@@ -256,14 +258,23 @@ export function checkUpdateItem(
 
   // Minimum & recovery
   const siblingNodes = match.parent?.kind === "group" ? (match.parent.children ?? []) : [];
+  if (hasMinimum && (target.kind === "bonus" || target.kind === "requirement")) {
+    throw new Error(`'minimum' doesn't apply to a ${target.kind} ('${target.name}').`);
+  }
+  if (hasRecovery && !RECOVERABLE_KINDS.has(target.kind)) {
+    throw new Error(`'recovery' only applies to grades, groups and formulas ('${target.name}' is a ${target.kind}).`);
+  }
   if (hasMinimum) {
     if (args.minimum === null) {
       updateSpec.clearMinimum = true;
       changesDesc.push("quitar mínimo");
     } else {
       const parsed = parseMinimum(args.minimum, siblingNodes, target);
+      if (parsed.target !== undefined && match.parent?.kind !== "group") {
+        throw new Error(`'${target.name}' has no siblings to send its weight to: it isn't inside a group.`);
+      }
       updateSpec.minimum = parsed;
-      changesDesc.push(`mínimo ≥ ${parsed.threshold}`);
+      changesDesc.push(`mínimo ≥ ${numberES(parsed.threshold)}`);
     }
   }
   if (hasRecovery) {
@@ -273,7 +284,7 @@ export function checkUpdateItem(
     } else {
       const parsed = parseRecovery(args.recovery);
       updateSpec.recovery = parsed;
-      changesDesc.push(`recuperación ${parsed.rule}`);
+      changesDesc.push(`recuperación: ${recoveryES(parsed)}`);
     }
   }
 
@@ -315,7 +326,7 @@ export function checkUpdateItem(
       updateSpec.siblingWeights = resolved.siblingWeights;
     }
     previewWeights = resolved.allAfter;
-    changesDesc.push(`peso ${pct(resolved.targetWeight)}%`);
+    changesDesc.push(`peso ${pctES(resolved.targetWeight)}`);
   }
 
   const afterNode = buildUpdatedPreviewNode(target, updateSpec);
@@ -398,6 +409,9 @@ export function checkAddItem(
     counter: { count: 0 },
   });
 
+  settleTree(normalizedItem, []);
+  normalizedItem.id = randomItemID();
+
   // Check duplicate leaf names across the subject tree.
   const existingNames = collectGradedOrLeafNames(tree);
   for (const newLeaf of collectSpecLeafNames(normalizedItem)) {
@@ -424,7 +438,8 @@ export function checkAddItem(
   }
 
   const addSpec: Record<string, unknown> = {
-    parentID: parent.id ?? "root",
+    // Without an id (the app hasn't made it up yet) it's found by name.
+    parentID: parent.id ?? (parentMatch.parent ? "" : "root"),
     parentName: parent.name,
     item: normalizedItem,
     ...(Object.keys(resolved.siblingWeights).length > 0 ? { siblingWeights: resolved.siblingWeights } : {}),
@@ -436,7 +451,7 @@ export function checkAddItem(
       sitting,
       addItem: addSpec,
     },
-    summary: `${subject.name}: añadir «${normalizedItem.name}» en ${parent.name}${isWeighted ? ` (${pct(resolved.newItemWeight)}%)` : ""}`,
+    summary: `${subject.name}: añadir «${normalizedItem.name}» en ${parent.name}${isWeighted ? ` (${pctES(resolved.newItemWeight)})` : ""}`,
     preview: {
       before: {
         parentGroup: parent.name,
@@ -484,7 +499,7 @@ export function checkRemoveItem(
   const rebalance = args.rebalance === true;
   const resolved = resolveGroupWeightsForRemove(parent, target, remaining, args.sibling_weights, rebalance, isWeighted);
 
-  const lostGrades = collectEnteredGrades(target);
+  const lostGrades = collectEnteredGrades(target).map(withoutKind);
   const warnings: string[] = [];
   if (lostGrades.length > 0) {
     warnings.push(`${lostGrades.length} entered grade(s) will be removed with '${target.name}'.`);
@@ -546,24 +561,32 @@ export function checkSetEvaluation(
     counter: { count: 0 },
   });
 
+  settleTree(normalized, nodeIDs(oldTree));
+
   // Match old entered grades against stable IDs retained in the new tree.
   const oldGrades = collectEnteredGrades(oldTree);
   const newNodesById = collectSpecNodesById(normalized);
+  const oldIDs = new Set(nodeIDs(oldTree));
+  const named = keptByName(oldTree, normalized);
+  const newByName = new Map(
+    specNodes(normalized).filter((n) => !n.id || !oldIDs.has(n.id.toLowerCase())).map((n) => [`${n.kind}/${n.name}`, n]),
+  );
   const preservedGrades: PreservedGradeImpact[] = [];
   const lostGrades: GradeImpact[] = [];
 
   for (const g of oldGrades) {
-    const matched = g.id ? newNodesById.get(g.id.toLowerCase()) : undefined;
-    if (matched && (matched.kind === "grade" || matched.kind === "bonus")) {
+    // Without its id, a grade stays with the item that has its name.
+    const matched = (g.id ? newNodesById.get(g.id.toLowerCase()) : undefined) ?? (named.has(`${g.kind}/${g.name}`) ? newByName.get(`${g.kind}/${g.name}`) : undefined);
+    if (matched && matched.kind === g.kind) {
       preservedGrades.push({
-        id: g.id!,
+        id: g.id ?? g.name,
         from: g.name,
         to: matched.name,
         value: g.value,
         outOf: g.outOf,
       });
     } else {
-      lostGrades.push(g);
+      lostGrades.push(withoutKind(g));
     }
   }
 
@@ -597,11 +620,74 @@ export function normalizeEvaluationTreeForNewSubject(raw: unknown): EvaluationNo
   if (!raw || typeof raw !== "object") {
     throw new Error("'evaluation' must be an object describing the subject's evaluation tree.");
   }
-  return normalizeEvaluationNode(raw as Record<string, unknown>, {
+  const spec = normalizeEvaluationNode(raw as Record<string, unknown>, {
     isRoot: true,
     depth: 0,
     counter: { count: 0 },
   });
+  settleTree(spec, []);
+  return spec;
+}
+
+/**
+ * Gives every item of a group the id it'll have in the app, so later changes can point at it before
+ * the app has applied this one. Ids the AI made up go; the ones in `existing` stay.
+ */
+function settleTree(root: EvaluationNodeSpec, existing: string[]): void {
+  // How many items can still take each id: schemes copied from one another can share some.
+  const known = new Map<string, number>();
+  for (const id of existing) known.set(id, (known.get(id) ?? 0) + 1);
+  const walk = (node: EvaluationNodeSpec): void => {
+    const id = node.id?.toLowerCase();
+    if (id !== undefined && known.has(id)) {
+      const left = known.get(id)!;
+      if (left === 0) throw new Error(`Two items have the id '${node.id}'. Keep each id on one item, and leave it out of new ones.`);
+      known.set(id, left - 1);
+    }
+    if (node.kind === "group") {
+      const children = node.children ?? [];
+      const renamed = new Map<string, string>();
+      for (const child of children) {
+        const keeps = child.id !== undefined && known.has(child.id.toLowerCase());
+        // A path ("root/var:P") tells the app which grade to keep, but it can't be an item's id.
+        if (keeps && (uuidOf(child.id) || child.kind === "grade" || child.kind === "bonus")) continue;
+        const id = randomItemID();
+        renamed.set(child.id ?? child.name, id);
+        child.id = id;
+      }
+      for (const child of children) {
+        if (child.absorbedBy) child.absorbedBy = renamed.get(child.absorbedBy) ?? child.absorbedBy;
+        if (child.minimum?.target) child.minimum.target = renamed.get(child.minimum.target) ?? child.minimum.target;
+      }
+    } else {
+      for (const child of node.children ?? []) {
+        if (child.minimum?.target !== undefined) {
+          throw new Error(`The minimum of '${child.name}' can't send its weight elsewhere: it isn't inside a group.`);
+        }
+        if (child.id !== undefined && !known.has(child.id.toLowerCase())) delete child.id;
+      }
+    }
+    for (const child of node.children ?? []) walk(child);
+  };
+  if (root.id !== undefined && !known.has(root.id.toLowerCase())) delete root.id;
+  walk(root);
+}
+
+/** Upper case, as the app writes them. */
+function randomItemID(): string {
+  return randomUUID().toUpperCase();
+}
+
+function nodeIDs(node: EvaluationNode): string[] {
+  return [...(node.id ? [node.id.toLowerCase()] : []), ...(node.children ?? []).flatMap(nodeIDs)];
+}
+
+function specNodes(spec: EvaluationNodeSpec): EvaluationNodeSpec[] {
+  return [spec, ...(spec.children ?? []).flatMap(specNodes)];
+}
+
+function withoutKind({ kind: _kind, ...grade }: GradeImpact & { kind: string }): GradeImpact {
+  return grade;
 }
 
 // MARK: - Tree normalization & validation
@@ -644,9 +730,13 @@ function normalizeEvaluationNode(
   }
 
   if (raw.recovery !== undefined && raw.recovery !== null) {
+    if (!RECOVERABLE_KINDS.has(inferredKind)) throw new Error(`'recovery' doesn't apply to a ${inferredKind} ('${name}').`);
     spec.recovery = parseRecovery(raw.recovery);
   }
   if (raw.minimum !== undefined && raw.minimum !== null) {
+    if (inferredKind === "bonus" || inferredKind === "requirement") {
+      throw new Error(`'minimum' doesn't apply to a ${inferredKind} ('${name}').`);
+    }
     spec.minimum = parseMinimum(raw.minimum, ctx.siblingNodes);
   }
 
@@ -712,13 +802,15 @@ function normalizeEvaluationNode(
           children[i].weight = round6(rawWeights[i] / scale);
         }
       } else if (combination !== "undecided") {
+        // In a sum, 1 is the whole ten points: anything well over that was meant as a percentage.
+        const scale = rawChildren.some((c) => typeof c.weight === "number" && c.weight > 1.5) ? 100 : 1;
         for (let i = 0; i < children.length; i++) {
           const w = rawChildren[i].weight;
           if (w !== undefined && w !== null) {
             if (typeof w !== "number" || !Number.isFinite(w) || w < 0) {
               throw new Error(`Weight of '${children[i].name}' in '${name}' must be >= 0.`);
             }
-            children[i].weight = w;
+            children[i].weight = round6(w / scale);
           }
         }
       }
@@ -788,13 +880,14 @@ function normalizeEvaluationNode(
       if (!Array.isArray(raw.children) || raw.children.length < 2) {
         throw new Error(`Alternatives '${name}' requires at least 2 branches in 'children'.`);
       }
-      spec.children = (raw.children as Array<Record<string, unknown>>).map((b) =>
-        normalizeEvaluationNode(b, {
+      spec.children = (raw.children as Array<Record<string, unknown>>).map((b) => {
+        if (!b || typeof b !== "object") throw new Error(`Every branch of alternatives '${name}' must be an object.`);
+        return normalizeEvaluationNode(b, {
           isRoot: false,
           depth: ctx.depth + 1,
           counter: ctx.counter,
-        }),
-      );
+        });
+      });
       const pickBest = raw.pick_best !== undefined ? raw.pick_best : raw.pickBest;
       if (typeof pickBest === "boolean") spec.pickBest = pickBest;
       const sel = raw.selected_branch !== undefined ? raw.selected_branch : raw.selectedBranch;
@@ -834,6 +927,9 @@ function normalizeEvaluationNode(
   }
 
   if (ctx.isRoot) {
+    if (spec.minimum?.target !== undefined) {
+      throw new Error(`The minimum of '${name}' can't send its weight elsewhere: it's the whole evaluation.`);
+    }
     validateUniqueLeafNames(spec);
   }
   return spec;
@@ -874,8 +970,8 @@ function resolveGroupWeightsForUpdate(
     ...(rawNewWeight !== undefined ? [targetWeight] : []),
     ...Array.from(explicitSiblings.values()),
   ];
-  const looksLikePercent = allSpecified.some((w) => w > 1.005)
-    || (rawNewWeight !== undefined && targetWeight > 1.005);
+  const looksLikePercent = allSpecified.some((w) => w > 1.005);
+  if (isWeighted) refuseAmbiguousOne(rawNewWeight, allSpecified, others.length);
   const scale = looksLikePercent ? 100 : 1;
   if (rawNewWeight !== undefined) targetWeight = targetWeight / scale;
   for (const [key, val] of explicitSiblings.entries()) {
@@ -889,20 +985,7 @@ function resolveGroupWeightsForUpdate(
     weightsByNode.set(sib, explicitSiblings.has(k) ? explicitSiblings.get(k)! : (sib.weight ?? 0));
   }
 
-  if (isWeighted && rebalance && explicitSiblings.size === 0 && others.length > 0) {
-    if (targetWeight > 1 + WEIGHT_TOLERANCE) {
-      throw new Error(`Weight ${pct(targetWeight)}% cannot exceed 100%.`);
-    }
-    const remainingTarget = Math.max(0, 1 - targetWeight);
-    const currentOtherSum = others.reduce((s, c) => s + (c.weight ?? 0), 0);
-    for (const sib of others) {
-      const next = currentOtherSum > 0
-        ? remainingTarget * ((sib.weight ?? 0) / currentOtherSum)
-        : remainingTarget / others.length;
-      weightsByNode.set(sib, round6(next));
-      explicitSiblings.set(sib.id ?? sib.name, round6(next));
-    }
-  }
+  if (isWeighted && rebalance) fillWeights(others, targetWeight, explicitSiblings, weightsByNode);
 
   if (isWeighted) {
     const total = Array.from(weightsByNode.values()).reduce((a, b) => a + b, 0);
@@ -960,6 +1043,7 @@ function resolveGroupWeightsForAdd(
     ...Array.from(explicitSiblings.values()),
   ];
   const scale = specifiedValues.some((w) => w > 1.005) ? 100 : 1;
+  if (isWeighted) refuseAmbiguousOne(rawNewWeight, specifiedValues, existing.length);
   if (newWeight !== undefined) newWeight = newWeight / scale;
   for (const [k, v] of explicitSiblings.entries()) explicitSiblings.set(k, v / scale);
 
@@ -970,24 +1054,10 @@ function resolveGroupWeightsForAdd(
   }
 
   if (isWeighted) {
-    if (rebalance && explicitSiblings.size === 0) {
-      const totalCount = existing.length + 1;
-      if (newWeight === undefined) {
-        newWeight = round6(1 / totalCount);
-        for (const sib of existing) {
-          weightsByNode.set(sib, newWeight);
-          explicitSiblings.set(sib.id ?? sib.name, newWeight);
-        }
-      } else {
-        if (newWeight > 1 + WEIGHT_TOLERANCE) throw new Error(`Weight ${pct(newWeight)}% cannot exceed 100%.`);
-        const remaining = Math.max(0, 1 - newWeight);
-        const curSum = existing.reduce((s, c) => s + (c.weight ?? 0), 0);
-        for (const sib of existing) {
-          const next = curSum > 0 ? remaining * ((sib.weight ?? 0) / curSum) : remaining / existing.length;
-          weightsByNode.set(sib, round6(next));
-          explicitSiblings.set(sib.id ?? sib.name, round6(next));
-        }
-      }
+    if (rebalance) {
+      // With no weight given it takes an equal share, and the rest keep theirs among themselves.
+      newWeight ??= round6(1 / (existing.length + 1));
+      fillWeights(existing, newWeight, explicitSiblings, weightsByNode);
     } else if (newWeight === undefined) {
       throw new Error(`Adding '${newItemName}' to weighted group '${parent.name}' requires 'item.weight' (or 'rebalance: true').`);
     }
@@ -1044,14 +1114,7 @@ function resolveGroupWeightsForRemove(
     weightsByNode.set(sib, explicitSiblings.has(k) ? explicitSiblings.get(k)! : (sib.weight ?? 0));
   }
 
-  if (isWeighted && rebalance && explicitSiblings.size === 0) {
-    const curSum = remaining.reduce((s, c) => s + (c.weight ?? 0), 0);
-    for (const sib of remaining) {
-      const next = curSum > 0 ? (sib.weight ?? 0) / curSum : 1 / remaining.length;
-      weightsByNode.set(sib, round6(next));
-      explicitSiblings.set(sib.id ?? sib.name, round6(next));
-    }
-  }
+  if (isWeighted && rebalance) fillWeights(remaining, 0, explicitSiblings, weightsByNode);
 
   if (isWeighted) {
     const total = Array.from(weightsByNode.values()).reduce((a, b) => a + b, 0);
@@ -1076,6 +1139,32 @@ function resolveGroupWeightsForRemove(
       weight: round6(weightsByNode.get(c)!),
     })),
   };
+}
+
+/** Shares what's left of the 100% among the siblings with no weight given, as they had it. */
+function fillWeights(
+  siblings: EvaluationNode[],
+  taken: number,
+  explicit: Map<string, number>,
+  weights: Map<EvaluationNode, number>,
+): void {
+  const free = siblings.filter((s) => !explicit.has(s.id ?? s.name));
+  const used = taken + Array.from(explicit.values()).reduce((a, b) => a + b, 0);
+  if (used > 1 + WEIGHT_TOLERANCE) throw new Error(`The weights given add up to ${pct(used)}%, more than 100%.`);
+  const left = Math.max(0, 1 - used);
+  const current = free.reduce((sum, s) => sum + (s.weight ?? 0), 0);
+  for (const sibling of free) {
+    const next = round6(current > 0 ? left * ((sibling.weight ?? 0) / current) : left / free.length);
+    weights.set(sibling, next);
+    explicit.set(sibling.id ?? sibling.name, next);
+  }
+}
+
+/** A lone 1 can be 1% or the whole 100%, and taking it wrong would empty the other items. */
+function refuseAmbiguousOne(raw: unknown, specified: number[], siblingCount: number): void {
+  if (raw === 1 && siblingCount > 0 && !specified.some((w) => w > 1.005)) {
+    throw new Error("A 'weight' of 1 can mean 1% or 100%. Pass 0.01 for 1%, or 100 for 100%.");
+  }
 }
 
 function parseSiblingWeightsMap(raw: unknown, siblings: EvaluationNode[]): Map<string, number> {
@@ -1549,11 +1638,13 @@ function findSpecSibling(ref: string, siblings: EvaluationNodeSpec[]): Evaluatio
   return siblings.find((s) => fold(s.name) === f);
 }
 
-function collectEnteredGrades(node: EvaluationNode): GradeImpact[] {
-  const out: GradeImpact[] = [];
+/** The grades entered in this sitting: one it shows from the ordinary isn't its own to lose. */
+function collectEnteredGrades(node: EvaluationNode): Array<GradeImpact & { kind: string }> {
+  const out: Array<GradeImpact & { kind: string }> = [];
   function walk(n: EvaluationNode): void {
-    if (n.grade != null) {
+    if (n.grade != null && !n.grade.carriedOver) {
       out.push({
+        kind: n.kind,
         ...(n.id ? { id: n.id } : {}),
         name: n.name,
         value: n.grade.value,
@@ -1667,4 +1758,37 @@ function round6(value: number): number {
 
 function pct(fraction: number): number {
   return Math.round(fraction * 10000) / 100;
+}
+
+// MARK: - Spanish, for what the user reads in Cambios
+
+/** 8.5 as the user writes it: "8,5". */
+export function numberES(value: number): string {
+  return String(Math.round(value * 10_000) / 10_000).replace(".", ",");
+}
+
+function pctES(fraction: number): string {
+  return `${numberES(pct(fraction))} %`;
+}
+
+const CATEGORY_ES = { exam: "examen", quiz: "control", work: "trabajo", other: "otro" };
+
+function combinationES(combination: string): string {
+  const best = /^bestOf\((\d+)\)$/.exec(combination);
+  if (best) return best[1] === "1" ? "la mejor nota" : `las ${best[1]} mejores`;
+  const names: Record<string, string> = {
+    weightedAverage: "media ponderada", sum: "suma", max: "la nota más alta", min: "la nota más baja", undecided: "por definir",
+  };
+  return names[combination] ?? combination;
+}
+
+function recoveryES(recovery: RecoverySpec): string {
+  switch (recovery.rule) {
+    case "recoverable_in_extraordinary": return "recuperable en extraordinaria";
+    case "not_recoverable": return "no recuperable";
+    case "partially_recoverable_in_final": return "parcialmente recuperable en el final";
+    case "saved_for_extraordinary": return "se guarda para extraordinaria";
+    case "saved_for_next_year": return "se guarda para el curso siguiente";
+    case "saved_if_at_least": return `se guarda si alcanza ${numberES(recovery.threshold ?? 0)}`;
+  }
 }

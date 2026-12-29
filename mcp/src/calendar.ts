@@ -166,7 +166,7 @@ export async function handleDeleteSnapshot(
   await db.prepare("DELETE FROM oauth_tokens WHERE channel_id = ?").bind(auth.channelId).run();
   await db.prepare("DELETE FROM operations WHERE channel_id = ?").bind(auth.channelId).run();
   await db
-    .prepare("UPDATE channels SET snapshot_json = NULL, allows_changes = NULL, updated_at = NULL WHERE id = ?")
+    .prepare("UPDATE channels SET snapshot_json = NULL, allows_changes = NULL, updated_at = NULL, ops_device = NULL, ops_lease_until = NULL WHERE id = ?")
     .bind(auth.channelId)
     .run();
   return jsonResponse({ ok: true });

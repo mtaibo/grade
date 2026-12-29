@@ -16,6 +16,7 @@ const MAX_SMALL_BODY_BYTES = 8 * 1024; // 8 KiB
 const PAIRING_TTL_MS = 5 * 60 * 1000; // 5 minutes
 const MAX_TOKEN_NAME_LENGTH = 80;
 const MAX_TOKENS_PER_CHANNEL = 30;
+const MAX_CONNECTIONS_PER_CHANNEL = 50;
 const LAST_USED_THROTTLE_MS = 60 * 1000; // 1 write per minute max per token
 const CHANNEL_CREATE_LIMIT = 100; // a whole university can share an address
 const CHANNEL_CREATE_WINDOW_MS = 60 * 60 * 1000; // 1 hour
@@ -359,7 +360,7 @@ export async function handleCreatePersonalToken(
   if (!auth) return jsonResponse({ error: "unauthorized" }, 401);
 
   const count = await db
-    .prepare("SELECT COUNT(*) AS n FROM oauth_tokens WHERE channel_id = ?")
+    .prepare("SELECT COUNT(*) AS n FROM oauth_tokens WHERE channel_id = ? AND kind = 'personal'")
     .bind(auth.channelId)
     .first<{ n: number }>();
   if ((count?.n ?? 0) >= MAX_TOKENS_PER_CHANNEL) {
@@ -404,6 +405,21 @@ export async function handleCreatePersonalToken(
     .run();
 
   return jsonResponse({ id, name, kind: "personal", scope, token, createdAt: nowMs }, 201);
+}
+
+/** An AI makes a new connection each time it's linked: past the limit, the longest unused go. */
+export async function pruneConnections(db: D1Database, channelId: string): Promise<void> {
+  await db
+    .prepare(
+      `DELETE FROM oauth_tokens
+       WHERE channel_id = ? AND kind = 'oauth' AND id NOT IN (
+         SELECT id FROM oauth_tokens
+         WHERE channel_id = ? AND kind = 'oauth'
+         ORDER BY COALESCE(last_used_at, created_at) DESC, rowid DESC LIMIT ?
+       )`,
+    )
+    .bind(channelId, channelId, MAX_CONNECTIONS_PER_CHANNEL)
+    .run();
 }
 
 export async function handleRevokeToken(

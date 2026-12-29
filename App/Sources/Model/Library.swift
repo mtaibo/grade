@@ -142,12 +142,33 @@ struct SubjectRecord: Identifiable, Codable, Equatable {
 
     /// The exam's date lives here, one per sitting. A final-exam grade with a date of its own (set
     /// before it was marked as the exam, or from an older version) hands it to the ordinary sitting
-    /// when that has none, so the exam never shows two different dates.
+    /// when that has none, so the exam never shows two different dates. The same goes for the
+    /// extraordinary sitting when it has its own tree.
     mutating func moveExamGradeDates() {
-        let dates = subject.root.grades.filter { $0.isFinalExam == true }.compactMap(\.date)
-        guard !dates.isEmpty else { return }
-        if ordinaryExamDate == nil { ordinaryExamDate = dates.min() }
-        subject.root.updateGrades { if $0.isFinalExam == true { $0.date = nil } }
+        func examDates(in root: Node) -> (start: Date, end: Date?)? {
+            root.grades.filter { $0.isFinalExam == true && $0.date != nil }
+                .min { $0.date! < $1.date! }
+                .map { ($0.date!, $0.endDate) }
+        }
+        let clear: (inout Grade) -> Void = { grade in
+            guard grade.isFinalExam == true else { return }
+            grade.date = nil
+            grade.endDate = nil
+        }
+        if let exam = examDates(in: subject.root) {
+            if ordinaryExamDate == nil {
+                ordinaryExamDate = exam.start
+                ordinaryExamEndDate = exam.end
+            }
+            subject.root.updateGrades(clear)
+        }
+        if let root = extraordinaryRoot, let exam = examDates(in: root) {
+            if extraordinaryExamDate == nil {
+                extraordinaryExamDate = exam.start
+                extraordinaryExamEndDate = exam.end
+            }
+            extraordinaryRoot?.updateGrades(clear)
+        }
     }
 
     /// Whether this leaf's ordinary grade carries over to the extraordinary sitting: for now
@@ -599,11 +620,11 @@ final class Library {
 
     /// Adds a subject with a single 100 % exam to start from; its evaluation is edited afterwards.
     @discardableResult
-    func addSubject(name: String, ects: Double = 6, year: Int, term: Int?) -> SubjectRecord.ID {
+    func addSubject(id: SubjectRecord.ID = UUID(), name: String, ects: Double = 6, year: Int, term: Int?) -> SubjectRecord.ID {
         let root = Node.group(Group(name: name, combination: .weightedAverage, children: [
             WeightedChild(weight: 1, node: .grade(Grade(name: "Examen", isFinalExam: true))),
         ]))
-        var record = SubjectRecord(subject: Subject(name: name, ectsCredits: ects, root: root), term: term)
+        var record = SubjectRecord(id: id, subject: Subject(name: name, ectsCredits: ects, root: root), term: term)
         // Bachillerato and ESO: a year-long subject starts with a grade per term.
         if term == nil, degree.studyType.gradesPerTerm, degree.termsPerYear > 1 {
             record.splitByTerm(degree.termLabels)
@@ -648,8 +669,8 @@ final class Library {
 
     /// Adds a ready-made subject to a year and term.
     @discardableResult
-    func addSubject(_ subject: Subject, year: Int, term: Int?) -> SubjectRecord.ID {
-        let record = SubjectRecord(subject: subject, term: term)
+    func addSubject(_ subject: Subject, id: SubjectRecord.ID = UUID(), year: Int, term: Int?) -> SubjectRecord.ID {
+        let record = SubjectRecord(id: id, subject: subject, term: term)
         hasStudy = true
         courses[courseIndex(forYear: year)].subjects.append(record)
         save()

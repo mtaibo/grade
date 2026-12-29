@@ -6,7 +6,10 @@ CREATE TABLE IF NOT EXISTS channels (
   snapshot_json TEXT,
   allows_changes INTEGER,
   updated_at INTEGER,
-  created_at INTEGER NOT NULL
+  created_at INTEGER NOT NULL,
+  -- The device applying AI changes now, and until when the others leave them to it.
+  ops_device TEXT,
+  ops_lease_until INTEGER
 );
 
 -- Subscribable calendars (src/calendar.ts), several per channel, each at its own address.
@@ -101,6 +104,8 @@ CREATE TABLE IF NOT EXISTS link_requests (
   channel_id TEXT REFERENCES channels(id) ON DELETE CASCADE,
   scope TEXT,
   expires_at INTEGER NOT NULL,
-  created_at INTEGER NOT NULL
+  created_at INTEGER NOT NULL,
+  -- When the page first collected the approval.
+  delivered_at INTEGER
 );
 CREATE INDEX IF NOT EXISTS idx_link_requests_expires ON link_requests(expires_at);

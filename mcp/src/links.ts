@@ -9,6 +9,8 @@ import type { D1Database } from "./types.ts";
 
 const LINK_TTL_MS = 10 * 60 * 1000;
 const AUTH_CODE_TTL_MS = 2 * 60 * 1000;
+/** How long the page can ask again for an approval whose answer got lost on the way. */
+const REDELIVERY_MS = 60 * 1000;
 const MAX_BODY_BYTES = 2 * 1024;
 const OPEN_LIMIT = 60;
 const OPEN_WINDOW_MS = 15 * 60 * 1000;
@@ -104,8 +106,15 @@ export async function handleLinkStatus(request: Request, db: D1Database, nowMs =
   }
   if (row.status !== "approved" || !row.channel_id) return jsonResponse({ status: row.status });
 
-  // Handed over once: whoever deletes the row gets the code.
-  const taken = await db.prepare("DELETE FROM link_requests WHERE id_hash = ?").bind(idHash).run();
+  // Handed over to whoever has the secret, and for a minute only: each time with a code of its own,
+  // good for one use.
+  const taken = await db
+    .prepare(
+      `UPDATE link_requests SET delivered_at = COALESCE(delivered_at, ?)
+       WHERE id_hash = ? AND status = 'approved' AND (delivered_at IS NULL OR delivered_at > ?)`,
+    )
+    .bind(nowMs, idHash, nowMs - REDELIVERY_MS)
+    .run();
   if ((taken.meta.changes ?? 0) !== 1) return jsonResponse({ status: "expired" });
   const redirect = await issueAuthorizationCode(
     db,
@@ -176,25 +185,31 @@ export async function handleAnswerLink(
   id: string,
   nowMs = Date.now(),
 ): Promise<Response> {
-  const auth = await authenticateWriter(request, db);
-  if (!auth) return jsonResponse({ error: "unauthorized" }, 401);
   const body = await readBody(request);
+  const auth = await authenticateWriter(request, db);
+  // Saying no needs no account: whoever turned it down may never have used «Conectar con IA».
+  if (!auth && body?.approve !== false) return jsonResponse({ error: "unauthorized" }, 401);
   if (!body || typeof body.approve !== "boolean") return jsonResponse({ error: "invalid_request" }, 400);
 
   const idHash = await sha256Hex(id);
   const row = await db
-    .prepare("SELECT number FROM link_requests WHERE id_hash = ? AND status = 'pending' AND expires_at > ?")
+    .prepare("SELECT number, status, channel_id FROM link_requests WHERE id_hash = ? AND expires_at > ?")
     .bind(idHash, nowMs)
-    .first<{ number: number }>();
+    .first<{ number: number; status: string; channel_id: string | null }>();
   if (!row) return jsonResponse({ error: "not_found" }, 404);
 
   const matches = body.number === row.number;
-  const approved = body.approve && matches;
+  const approved = Boolean(auth) && body.approve && matches;
+  if (row.status !== "pending") {
+    // The same yes again, because the app didn't get the answer to the first one.
+    const isRepeated = approved && row.status === "approved" && row.channel_id === auth?.channelId;
+    return isRepeated ? jsonResponse({ ok: true }) : jsonResponse({ error: "not_found" }, 404);
+  }
   const res = await db
     .prepare("UPDATE link_requests SET status = ?, channel_id = ?, scope = ? WHERE id_hash = ? AND status = 'pending'")
     .bind(
       approved ? "approved" : "denied",
-      approved ? auth.channelId : null,
+      approved && auth ? auth.channelId : null,
       approved ? (body.canWrite === true ? "read write" : "read") : null,
       idHash,
     )

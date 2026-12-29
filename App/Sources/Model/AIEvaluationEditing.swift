@@ -43,6 +43,8 @@ struct AIEvaluationNodeSpec: Codable, Equatable, Sendable {
     var selectedBranch: Int?
     var parentCap: Double?
     var children: [AIEvaluationNodeSpec]?
+
+    var allIDs: [String] { (id.map { [$0] } ?? []) + (children ?? []).flatMap(\.allIDs) }
 }
 
 struct AIUpdateItemSpec: Codable, Equatable, Sendable {
@@ -85,6 +87,8 @@ enum AIEvaluationEditing {
         let gradeID: UUID
         let date: Date?
         let endDate: Date?
+        /// Letters or a percentage: the AI doesn't see it, so it can't send it back.
+        let inputStyle: GradeInputStyle?
     }
 
     // MARK: - Public entry points
@@ -92,7 +96,7 @@ enum AIEvaluationEditing {
     /// Builds a fresh `Engine.Node` from a spec (used by `add_subject` with a full evaluation tree).
     static func buildNode(from spec: AIEvaluationNodeSpec) throws -> Node {
         var node = try constructNode(spec, preservedGrades: [:])
-        try validateWeights(in: node, pathName: node.title)
+        try validateWeights(in: node)
         node.identifyGrades()
         node.sanitize()
         return node
@@ -111,7 +115,13 @@ enum AIEvaluationEditing {
         let openingExtra = record.extraordinaryRoot?.gradeIDsByName ?? [:]
 
         let oldRoot = session == .extraordinary ? (record.extraordinaryRoot ?? record.subject.root) : record.subject.root
-        let preserved = collectPreservedGrades(in: oldRoot)
+        var preserved = collectPreservedGrades(in: oldRoot)
+        // One that comes back without its id is still the same note if it keeps its name.
+        let claimed = Set(spec.allIDs.compactMap { preserved[$0.lowercased()]?.gradeID })
+        for grade in oldRoot.grades {
+            guard let id = grade.id, !claimed.contains(id), preserved[nameKey(grade.name)] == nil else { continue }
+            preserved[nameKey(grade.name)] = preserved[id.uuidString.lowercased()]
+        }
         let oldBonusNames = collectBonusNamesByID(in: oldRoot)
         var bonusRenames: [(old: String, new: String)] = []
 
@@ -121,7 +131,7 @@ enum AIEvaluationEditing {
             oldBonusNames: oldBonusNames,
             bonusRenames: &bonusRenames
         )
-        try validateWeights(in: newRoot, pathName: newRoot.title)
+        try validateWeights(in: newRoot)
 
         switch session {
         case .ordinary:
@@ -130,14 +140,7 @@ enum AIEvaluationEditing {
             record.extraordinaryRoot = newRoot
         }
 
-        for rename in bonusRenames where rename.old != rename.new {
-            if session == .ordinary, let entry = record.entries.removeValue(forKey: rename.old) {
-                record.entries[rename.new] = entry
-            }
-            if let entry = record.extraordinaryEntries.removeValue(forKey: rename.old) {
-                record.extraordinaryEntries[rename.new] = entry
-            }
-        }
+        renameEntries(bonusRenames, in: &record, session: session)
 
         record.reassignGrades(
             openingIDs: openingOrdinary,
@@ -161,10 +164,11 @@ enum AIEvaluationEditing {
 
         var root = session == .extraordinary ? (record.extraordinaryRoot ?? record.subject.root) : record.subject.root
         var bonusRename: (old: String, new: String)?
+        let offWeights = offWeights(in: root)
         let found = try mutateNode(
             &root,
             nodeID: Library.rootNodeID(for: root),
-            targetID: spec.itemID,
+            targetID: currentID(spec.itemID, in: root),
             targetName: spec.itemName,
             inGroup: nil,
             spec: spec,
@@ -174,7 +178,7 @@ enum AIEvaluationEditing {
             throw AIEvaluationError(message: "Item '\(spec.itemName ?? spec.itemID ?? "")' not found in \(record.subject.name).")
         }
 
-        try validateWeights(in: root, pathName: root.title)
+        try validateWeights(in: root, except: offWeights)
 
         switch session {
         case .ordinary:
@@ -183,14 +187,7 @@ enum AIEvaluationEditing {
             record.extraordinaryRoot = root
         }
 
-        if let rename = bonusRename, rename.old != rename.new {
-            if let entry = record.entries.removeValue(forKey: rename.old) {
-                record.entries[rename.new] = entry
-            }
-            if let entry = record.extraordinaryEntries.removeValue(forKey: rename.old) {
-                record.extraordinaryEntries[rename.new] = entry
-            }
-        }
+        if let bonusRename { renameEntries([bonusRename], in: &record, session: session) }
 
         record.reassignGrades(
             openingIDs: openingOrdinary,
@@ -213,6 +210,7 @@ enum AIEvaluationEditing {
         let openingExtra = record.extraordinaryRoot?.gradeIDsByName ?? [:]
 
         var root = session == .extraordinary ? (record.extraordinaryRoot ?? record.subject.root) : record.subject.root
+        let offWeights = offWeights(in: root)
         let found = try insertIntoGroup(
             &root,
             nodeID: Library.rootNodeID(for: root),
@@ -224,7 +222,7 @@ enum AIEvaluationEditing {
             throw AIEvaluationError(message: "Parent group '\(spec.parentName ?? spec.parentID ?? "root")' not found in \(record.subject.name).")
         }
 
-        try validateWeights(in: root, pathName: root.title)
+        try validateWeights(in: root, except: offWeights)
 
         switch session {
         case .ordinary:
@@ -254,10 +252,11 @@ enum AIEvaluationEditing {
         let openingExtra = record.extraordinaryRoot?.gradeIDsByName ?? [:]
 
         var root = session == .extraordinary ? (record.extraordinaryRoot ?? record.subject.root) : record.subject.root
+        let offWeights = offWeights(in: root)
         let found = try deleteFromGroup(
             &root,
             nodeID: Library.rootNodeID(for: root),
-            targetID: spec.itemID,
+            targetID: currentID(spec.itemID, in: root),
             targetName: spec.itemName,
             siblingWeights: spec.siblingWeights
         )
@@ -265,7 +264,7 @@ enum AIEvaluationEditing {
             throw AIEvaluationError(message: "Item '\(spec.itemName ?? spec.itemID ?? "")' not found in \(record.subject.name).")
         }
 
-        try validateWeights(in: root, pathName: root.title)
+        try validateWeights(in: root, except: offWeights)
 
         switch session {
         case .ordinary:
@@ -283,7 +282,26 @@ enum AIEvaluationEditing {
         record.moveExamGradeDates()
     }
 
+    /// A bonus has no id: its grade goes by its name, in the sitting whose tree changed and in the
+    /// extraordinary one too while it uses the ordinary tree.
+    private static func renameEntries(_ renames: [(old: String, new: String)], in record: inout SubjectRecord, session: Convocatoria) {
+        func renamed(_ entries: [String: GradeEntry]) -> [String: GradeEntry] {
+            // All taken out first, so two that swap names swap their grades.
+            var result = entries
+            for rename in renames { result[rename.old] = nil }
+            for rename in renames { if let entry = entries[rename.old] { result[rename.new] = entry } }
+            return result
+        }
+        if session == .ordinary { record.entries = renamed(record.entries) }
+        if session == .extraordinary || record.extraordinaryRoot == nil {
+            record.extraordinaryEntries = renamed(record.extraordinaryEntries)
+        }
+    }
+
     // MARK: - Preserved grade map
+
+    /// Never an id: those have no spaces.
+    private static func nameKey(_ name: String) -> String { "name: \(name)" }
 
     private static func collectPreservedGrades(in root: Node) -> [String: PreservedGradeInfo] {
         var map: [String: PreservedGradeInfo] = [:]
@@ -291,7 +309,7 @@ enum AIEvaluationEditing {
             switch node {
             case .grade(let grade):
                 if let gid = grade.id {
-                    let info = PreservedGradeInfo(gradeID: gid, date: grade.date, endDate: grade.endDate)
+                    let info = PreservedGradeInfo(gradeID: gid, date: grade.date, endDate: grade.endDate, inputStyle: grade.inputStyle)
                     map[nodeID.lowercased()] = info
                     map[gid.uuidString.lowercased()] = info
                 }
@@ -312,6 +330,7 @@ enum AIEvaluationEditing {
             }
         }
         walk(root, nodeID: Library.rootNodeID(for: root))
+        for (path, id) in gradePaths(in: root) { map[path] = map[id.uuidString.lowercased()] }
         return map
     }
 
@@ -339,6 +358,35 @@ enum AIEvaluationEditing {
         }
         walk(root, nodeID: Library.rootNodeID(for: root))
         return map
+    }
+
+    /// The place of the notes that go by an id of their own: alone, or in a formula. Notes from older
+    /// versions have none until the first edit, so the snapshot the AI read had their place instead.
+    private static func gradePaths(in root: Node) -> [String: UUID] {
+        var paths: [String: UUID] = [:]
+        func walk(_ node: Node, path: String) {
+            switch node {
+            case .grade(let grade):
+                paths[path.lowercased()] = grade.id
+            case .group(let group):
+                for child in group.children where child.node.asGrade == nil { walk(child.node, path: child.id.uuidString) }
+            case .formula(let formula):
+                for (name, child) in formula.variables { walk(child, path: "\(path)/var:\(name)") }
+            case .alternatives(let alternatives):
+                for (index, branch) in alternatives.branches.enumerated() {
+                    walk(branch.node, path: Library.branchNodeID(parentID: path, index: index))
+                }
+            case .bonus, .requirement:
+                break
+            }
+        }
+        walk(root, path: "root")
+        return paths
+    }
+
+    /// The id a note has now, for one sent by its place.
+    private static func currentID(_ id: String?, in root: Node) -> String? {
+        id.map { gradePaths(in: root)[$0.lowercased()]?.uuidString ?? $0 }
     }
 
     // MARK: - Constructing Engine.Node from spec
@@ -372,7 +420,7 @@ enum AIEvaluationEditing {
 
         switch spec.kind {
         case "grade":
-            let preserved = spec.id.flatMap { preservedGrades[$0.lowercased()] }
+            let preserved = spec.id.flatMap { preservedGrades[$0.lowercased()] } ?? preservedGrades[nameKey(trimmedName)]
             let scaleMax = spec.scaleMax ?? 10
             guard scaleMax.isFinite && scaleMax > 0 else {
                 throw AIEvaluationError(message: "'\(trimmedName)' needs a positive scale_max.")
@@ -389,7 +437,8 @@ enum AIEvaluationEditing {
                 minimum: minimum,
                 recovery: recovery,
                 date: preserved?.date,
-                endDate: preserved?.endDate
+                endDate: preserved?.endDate,
+                inputStyle: preserved?.inputStyle
             ))
 
         case "group":
@@ -901,34 +950,53 @@ enum AIEvaluationEditing {
         }
     }
 
-    private static func validateWeights(in node: Node, pathName: String) throws {
-        switch node {
-        case .group(let group):
-            if group.combination == .weightedAverage {
-                guard !group.children.isEmpty else {
-                    throw AIEvaluationError(message: "Group '\(pathName)' has no items.")
+    /// The weighted groups whose weights already didn't add up, with what they added up to.
+    private static func offWeights(in root: Node) -> [String: Double] {
+        var totals: [String: Double] = [:]
+        forEachWeightedGroup(in: root) { id, _, total in
+            if abs(total - 1) > weightTolerance { totals[id] = total }
+        }
+        return totals
+    }
+
+    private static func forEachWeightedGroup(
+        in root: Node, _ body: (_ id: String, _ group: Engine.Group, _ total: Double) throws -> Void
+    ) rethrows {
+        func walk(_ node: Node, id: String) throws {
+            switch node {
+            case .group(let group):
+                if group.combination == .weightedAverage {
+                    try body(id, group, group.children.reduce(0) { $0 + $1.weight })
                 }
-                let total = group.children.reduce(0) { $0 + $1.weight }
-                if abs(total - 1.0) > weightTolerance {
-                    let pct = (total * 1000).rounded() / 10
-                    throw AIEvaluationError(message: "Weights in '\(pathName)' add up to \(pct)%, not 100%.")
+                for child in group.children { try walk(child.node, id: child.id.uuidString) }
+            case .alternatives(let alternatives):
+                for (index, branch) in alternatives.branches.enumerated() {
+                    try walk(branch.node, id: Library.branchNodeID(parentID: id, index: index))
                 }
-            }
-            for child in group.children {
-                try validateWeights(in: child.node, pathName: child.node.title)
-            }
-        case .alternatives(let alternatives):
-            for branch in alternatives.branches {
-                try validateWeights(in: branch.node, pathName: branch.node.title)
-            }
-        case .formula(let formula):
-            for key in formula.variables.keys.sorted() {
-                if let child = formula.variables[key] {
-                    try validateWeights(in: child, pathName: child.title)
+            case .formula(let formula):
+                for name in formula.variables.keys.sorted() {
+                    if let child = formula.variables[name] {
+                        try walk(child, id: Library.formulaChildNodeID(child, parentID: id, variable: name))
+                    }
                 }
+            case .grade, .bonus, .requirement:
+                break
             }
-        case .grade, .bonus, .requirement:
-            break
+        }
+        try walk(root, id: Library.rootNodeID(for: root))
+    }
+
+    /// `except`: groups that were off before the edit and it hasn't touched. They're the user's to
+    /// fix, and no reason to refuse a change somewhere else.
+    private static func validateWeights(in root: Node, except known: [String: Double] = [:]) throws {
+        try forEachWeightedGroup(in: root) { id, group, total in
+            guard !group.children.isEmpty else {
+                throw AIEvaluationError(message: "Group '\(group.name)' has no items.")
+            }
+            guard abs(total - 1) > weightTolerance else { return }
+            if let before = known[id], abs(before - total) < 1e-9 { return }
+            let pct = (total * 1000).rounded() / 10
+            throw AIEvaluationError(message: "Weights in '\(group.name)' add up to \(pct)%, not 100%.")
         }
     }
 

@@ -1,4 +1,7 @@
 import { fold } from "./crypto.ts";
+import { allSubjects, ambiguousSubjects, matchSubjects } from "./lookup.ts";
+import { projectSnapshot, type PendingOperation, type Projection } from "./projection.ts";
+import { isoDayOfSnapshotDate, localDayString, localISO, resolveTimeZone } from "./time.ts";
 import type {
   AISnapshot,
   DateItem,
@@ -41,7 +44,7 @@ export const TOOL_DEFINITIONS: McpToolDefinition[] = [
     name: "list_subjects",
     title: "List subjects and record",
     description:
-      "List subjects (grade range, status, needed average, verdict) plus the overall/per-year academic record (GPA, credits). Filter by year/term or include archived studies.",
+      "List subjects (grade range, status, needed average, verdict) plus the overall/per-year academic record (GPA, credits). Filter by year/term or include archived studies. 'pendingChanges' lists changes Grade hasn't applied yet.",
     inputSchema: {
       type: "object",
       properties: {
@@ -57,7 +60,7 @@ export const TOOL_DEFINITIONS: McpToolDefinition[] = [
     name: "get_subject",
     title: "Read a subject",
     description:
-      "Full details of one subject: evaluation tree with stable node ids (keep ids when editing), entered grades, exam dates, notes, and needed grade.",
+      "Full details of one subject: evaluation tree with stable node ids (keep ids when editing), entered grades, exam dates, notes, and needed grade. Dates are the user's local time.",
     inputSchema: {
       type: "object",
       properties: {
@@ -76,7 +79,7 @@ export const TOOL_DEFINITIONS: McpToolDefinition[] = [
   {
     name: "upcoming_dates",
     title: "See upcoming dates",
-    description: "List upcoming (or recent past) exams, quizzes, and assignment deadlines.",
+    description: "List upcoming (or recent past) exams, quizzes, and assignment deadlines, in the user's local time.",
     inputSchema: {
       type: "object",
       properties: {
@@ -112,14 +115,15 @@ export function callTool(
   args: Record<string, unknown>,
   snapshot: AISnapshot,
   now = new Date(),
+  pending: PendingOperation[] = [],
 ): McpToolResult {
   switch (name) {
     case "list_subjects":
-      return handleListSubjects(args, snapshot);
+      return handleListSubjects(args, snapshot, pending);
     case "get_subject":
-      return handleGetSubject(args, snapshot);
+      return handleGetSubject(args, snapshot, pending);
     case "upcoming_dates":
-      return handleUpcomingDates(args, snapshot, now);
+      return handleUpcomingDates(args, snapshot, now, pending);
     case "get_schedule":
       return handleGetSchedule(args, snapshot, now);
     // Legacy alias kept for backwards compatibility with older clients.
@@ -130,10 +134,24 @@ export function callTool(
   }
 }
 
+const PENDING_NOTE =
+  "Grade applies these when the user opens it. Nothing else in this answer counts them yet, and they don't need to be asked for again.";
+
+/** What's been asked for and isn't in the figures yet, so an AI doesn't think it was lost. */
+function pendingFields(pending: PendingOperation[]): Record<string, unknown> {
+  if (!pending.length) return {};
+  return {
+    pendingChanges: pending.map((p) => ({ id: p.id, change: p.summary, askedAt: new Date(p.createdAt).toISOString() })),
+    pendingNote: PENDING_NOTE,
+  };
+}
+
 function handleListSubjects(
   args: Record<string, unknown>,
   snapshot: AISnapshot,
+  pending: PendingOperation[],
 ): McpToolResult {
+  const timeZone = resolveTimeZone(snapshot.timeZone);
   const yearFilter = typeof args.year === "number" && Number.isFinite(args.year) ? Math.trunc(args.year) : undefined;
   const termFilter = typeof args.term === "number" && Number.isFinite(args.term) ? Math.trunc(args.term) : undefined;
   const includeArchived = args.include_archived === true;
@@ -156,6 +174,8 @@ function handleListSubjects(
       usesCredits: snapshot.study.usesCredits,
     },
     generatedAt: snapshot.generatedAt,
+    timeZone,
+    ...pendingFields(pending),
     record: {
       average: round2(snapshot.record.average),
       passedCredits: snapshot.record.passedCredits,
@@ -175,7 +195,7 @@ function handleListSubjects(
       })),
     },
     count: filtered.length,
-    subjects: filtered.map((s) => summarizeSubject(s)),
+    subjects: filtered.map((s) => summarizeSubject(s, timeZone)),
   };
 
   if (includeArchived && (snapshot.archives ?? []).length > 0) {
@@ -198,6 +218,7 @@ function handleListSubjects(
 function handleGetSubject(
   args: Record<string, unknown>,
   snapshot: AISnapshot,
+  pending: PendingOperation[],
 ): McpToolResult {
   const query = typeof args.subject === "string" ? args.subject.trim() : "";
   if (!query) return errorResult("Missing required argument 'subject'.");
@@ -207,36 +228,31 @@ function handleGetSubject(
       ? args.session
       : "both";
 
-  const subjects = snapshot.courses.flatMap((c) => c.subjects);
-  const foldedQuery = fold(query);
-
-  let match = subjects.find(
-    (s) => s.id.toLowerCase() === query.toLowerCase() || fold(s.name) === foldedQuery,
-  );
-  if (!match) {
-    const partial = subjects.filter((s) => fold(s.name).includes(foldedQuery));
-    if (partial.length === 1) {
-      match = partial[0];
-    } else if (partial.length > 1) {
-      return errorResult(
-        `Multiple subjects match '${query}': ${partial.map((s) => s.name).join(", ")}. Please be more specific.`,
-      );
-    }
-  }
-
-  if (!match) {
-    const available = subjects.map((s) => s.name).join(", ");
+  // With the ones waiting to be added, which only exist in the projection.
+  const projection = projectSnapshot(snapshot, pending);
+  const matches = matchSubjects(allSubjects(projection.snapshot), query);
+  if (matches.length > 1) return errorResult(ambiguousSubjects(query, matches));
+  const projected = matches[0];
+  if (!projected) {
+    const available = allSubjects(projection.snapshot).map((s) => s.name).join(", ");
     return errorResult(
       available
         ? `Subject '${query}' not found. Available subjects: ${available}.`
         : `Subject '${query}' not found. There are no subjects in the current study.`,
     );
   }
+  const id = projected.id.toLowerCase();
+  const own = pending.filter((p) => p.id.toLowerCase() === id || String(p.args.subjectID ?? "").toLowerCase() === id);
+  if (projection.queuedSubjects.has(id)) return queuedSubject(projected, snapshot, projection, own);
+  const match = allSubjects(snapshot).find((s) => s.id === projected.id)!;
+  const timeZone = resolveTimeZone(snapshot.timeZone);
 
   const result: Record<string, unknown> = {
     id: match.id,
     name: match.name,
     generatedAt: snapshot.generatedAt,
+    timeZone,
+    ...pendingFields(own),
     year: match.year,
     yearLabel: match.yearLabel,
     term: match.term ?? null,
@@ -251,19 +267,64 @@ function handleGetSubject(
   };
 
   if (sessionArg === "ordinary" || sessionArg === "both") {
-    result.ordinary = formatSitting(match.ordinary);
+    result.ordinary = formatSitting(match.ordinary, timeZone);
   }
   if ((sessionArg === "extraordinary" || sessionArg === "both") && match.extraordinary) {
-    result.extraordinary = formatSitting(match.extraordinary);
+    result.extraordinary = formatSitting(match.extraordinary, timeZone);
+  }
+  // What the next change is checked against, with the ids of what's about to be added.
+  if (projection.changedSubjects.has(id)) {
+    result.afterPendingChanges = {
+      ...(sessionArg !== "extraordinary" ? { ordinary: formatProjected(projected.ordinary, timeZone) } : {}),
+      ...(sessionArg !== "ordinary" && projected.extraordinary
+        ? { extraordinary: formatProjected(projected.extraordinary, timeZone) }
+        : {}),
+    };
   }
 
   return jsonResult(result);
+}
+
+/** One an AI has asked to add and Grade hasn't yet: how it's graded, without any results. */
+function queuedSubject(
+  subject: SubjectItem,
+  snapshot: AISnapshot,
+  projection: Projection,
+  own: PendingOperation[],
+): McpToolResult {
+  return jsonResult({
+    ...(snapshot.chainsChanges === true ? { id: subject.id } : {}),
+    name: subject.name,
+    queued: true,
+    note: snapshot.chainsChanges === true
+      ? "This subject is queued: Grade adds it when the user opens it. It can already be changed; don't add it again."
+      : "This subject is queued: Grade adds it when the user opens it, and it can't be changed until then. Don't add it again.",
+    timeZone: resolveTimeZone(projection.snapshot.timeZone),
+    ...pendingFields(own),
+    year: subject.year,
+    yearLabel: subject.yearLabel,
+    term: subject.term ?? null,
+    termLabel: subject.termLabel,
+    ectsCredits: subject.ectsCredits,
+    annotations: subject.annotations || undefined,
+    ordinary: formatProjected(subject.ordinary, resolveTimeZone(projection.snapshot.timeZone)),
+  });
+}
+
+/** A sitting as it'll be: the tree, grades and dates. Its results are for Grade to work out. */
+function formatProjected(sitting: SittingInfo, timeZone: string): Record<string, unknown> {
+  return {
+    examDate: localISO(sitting.examDate, timeZone),
+    examEndDate: localISO(sitting.examEndDate, timeZone),
+    evaluation: compactNode(sitting.evaluation, timeZone),
+  };
 }
 
 function handleUpcomingDates(
   args: Record<string, unknown>,
   snapshot: AISnapshot,
   now: Date,
+  pending: PendingOperation[],
 ): McpToolResult {
   const days = clampInt(args.days, 30, 0, 365);
   const pastDays = clampInt(args.include_past_days, 0, 0, 365);
@@ -291,11 +352,12 @@ function handleUpcomingDates(
       if (subjectFilter && !fold(entry.item.subjectName).includes(subjectFilter)) return false;
       return true;
     })
-    .map(({ item, diffDays }) => formatDateItem(item, diffDays));
+    .map(({ item, diffDays }) => formatDateItem(item, diffDays, tz));
 
   return jsonResult({
     today: todayIso,
     timeZone: tz,
+    ...pendingFields(pending.filter((p) => p.tool === "set_date")),
     windowDays: { past: pastDays, ahead: days },
     count: items.length,
     dates: items,
@@ -515,7 +577,7 @@ function handleGetRecord(
   return jsonResult(payload);
 }
 
-function summarizeSubject(s: SubjectItem): Record<string, unknown> {
+function summarizeSubject(s: SubjectItem, timeZone: string): Record<string, unknown> {
   const sitting = activeSitting(s);
   return {
     id: s.id,
@@ -536,7 +598,7 @@ function summarizeSubject(s: SubjectItem): Record<string, unknown> {
     isComplete: sitting.isComplete,
     hasHonors: s.hasHonors,
     verdict: sitting.verdict,
-    examDate: sitting.examDate ?? undefined,
+    examDate: localISO(sitting.examDate, timeZone),
   };
 }
 
@@ -544,12 +606,12 @@ function activeSitting(s: SubjectItem): SittingInfo {
   return s.activeSession === "extraordinary" && s.extraordinary ? s.extraordinary : s.ordinary;
 }
 
-function formatSitting(sitting: SittingInfo): Record<string, unknown> {
+function formatSitting(sitting: SittingInfo, timeZone: string): Record<string, unknown> {
   return {
     session: sitting.session,
     label: sitting.label,
-    examDate: sitting.examDate ?? undefined,
-    examEndDate: sitting.examEndDate ?? undefined,
+    examDate: localISO(sitting.examDate, timeZone),
+    examEndDate: localISO(sitting.examEndDate, timeZone),
     isNotPresented: sitting.isNotPresented || undefined,
     worst: round2(sitting.worst),
     best: round2(sitting.best),
@@ -560,11 +622,11 @@ function formatSitting(sitting: SittingInfo): Record<string, unknown> {
     leafCount: sitting.leafCount,
     isComplete: sitting.isComplete,
     verdict: sitting.verdict,
-    evaluation: compactNode(sitting.evaluation),
+    evaluation: compactNode(sitting.evaluation, timeZone),
   };
 }
 
-function compactNode(node: EvaluationNode): Record<string, unknown> {
+function compactNode(node: EvaluationNode, timeZone: string): Record<string, unknown> {
   const out: Record<string, unknown> = {
     ...(node.id != null ? { id: node.id } : {}),
     kind: node.kind,
@@ -577,8 +639,8 @@ function compactNode(node: EvaluationNode): Record<string, unknown> {
   if (node.scaleMax != null) out.scaleMax = node.scaleMax;
   if (node.isFinalExam) out.isFinalExam = true;
   if (node.category != null) out.category = node.category;
-  if (node.date != null) out.date = node.date;
-  if (node.endDate != null) out.endDate = node.endDate;
+  if (node.date != null) out.date = localISO(node.date, timeZone);
+  if (node.endDate != null) out.endDate = localISO(node.endDate, timeZone);
   if (node.grade != null) {
     out.grade = {
       value: round2(node.grade.value),
@@ -596,56 +658,22 @@ function compactNode(node: EvaluationNode): Record<string, unknown> {
   if (node.pickBest != null) out.pickBest = node.pickBest;
   if (node.selectedBranch != null) out.selectedBranch = node.selectedBranch;
   if (node.parentCap != null) out.parentCap = node.parentCap;
-  if (node.children?.length) out.children = node.children.map(compactNode);
+  if (node.children?.length) out.children = node.children.map((child) => compactNode(child, timeZone));
   return out;
 }
 
-function formatDateItem(item: DateItem, diffDays: number): Record<string, unknown> {
+function formatDateItem(item: DateItem, diffDays: number, timeZone: string): Record<string, unknown> {
   return {
     subject: item.subjectName,
     year: item.year,
     termLabel: item.termLabel,
     title: item.title,
     kind: item.kind,
-    date: item.date,
-    endDate: item.endDate ?? undefined,
+    date: localISO(item.date, timeZone),
+    endDate: localISO(item.endDate, timeZone),
     isGraded: item.isGraded,
     daysFromNow: diffDays,
   };
-}
-
-function resolveTimeZone(raw?: string | null): string {
-  if (raw && typeof raw === "string") {
-    try {
-      Intl.DateTimeFormat("en-CA", { timeZone: raw });
-      return raw;
-    } catch {
-      // Invalid IANA timezone string: fall back to UTC.
-    }
-  }
-  return "UTC";
-}
-
-function localDayString(date: Date, timeZone: string): string {
-  const parts = new Intl.DateTimeFormat("en-CA", {
-    timeZone,
-    year: "numeric",
-    month: "2-digit",
-    day: "2-digit",
-  }).formatToParts(date);
-  const y = parts.find((p) => p.type === "year")?.value ?? "1970";
-  const m = parts.find((p) => p.type === "month")?.value ?? "01";
-  const d = parts.find((p) => p.type === "day")?.value ?? "01";
-  return `${y}-${m}-${d}`;
-}
-
-function isoDayOfSnapshotDate(raw: string | null | undefined, timeZone: string): string | null {
-  if (!raw) return null;
-  const trimmed = raw.trim();
-  if (/^\d{4}-\d{2}-\d{2}$/.test(trimmed)) return trimmed;
-  const ts = Date.parse(trimmed);
-  if (Number.isNaN(ts)) return null;
-  return localDayString(new Date(ts), timeZone);
 }
 
 function isoDayToEpochDay(isoDay: string): number {

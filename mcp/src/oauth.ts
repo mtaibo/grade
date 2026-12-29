@@ -10,7 +10,7 @@ import {
   sha256Hex,
   timingSafeEqual,
 } from "./crypto.ts";
-import { jsonResponse } from "./channels.ts";
+import { jsonResponse, pruneConnections } from "./channels.ts";
 import {
   issueAuthorizationCode,
   linkURL,
@@ -391,6 +391,7 @@ export async function handleToken(
     )
     .bind(tokenId, tokenHash, row.channel_id, row.client_id, row.client_name, scope, nowMs)
     .run();
+  await pruneConnections(db, row.channel_id);
 
   return jsonResponse({
     access_token: accessToken,

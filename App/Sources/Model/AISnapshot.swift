@@ -21,6 +21,9 @@ struct AISnapshot: Codable, Equatable, Sendable {
     var allowsChanges: Bool? = nil
     /// This version has no timetable screen, so AIs aren't offered to change one.
     var editsSchedule: Bool? = false
+    /// A subject an AI adds takes its change's id, so the server can accept more changes to it
+    /// before this one is applied.
+    var chainsChanges: Bool? = true
     /// IANA time zone identifier of the device that generated this snapshot (e.g. "Europe/Madrid").
     var timeZone: String? = nil
 
@@ -99,6 +102,8 @@ struct AISnapshot: Codable, Equatable, Sendable {
         var activeSession: String
         var ordinary: Sitting
         var extraordinary: Sitting?
+        /// The extraordinary sitting is graded with a tree of its own.
+        var hasOwnExtraordinary: Bool? = nil
     }
 
     struct Sitting: Codable, Equatable, Sendable {
@@ -307,7 +312,8 @@ extension Library {
                     annotations: record.annotations,
                     activeSession: record.activeSession.rawValue,
                     ordinary: ordinary,
-                    extraordinary: extraordinary
+                    extraordinary: extraordinary,
+                    hasOwnExtraordinary: record.extraordinaryRoot != nil
                 )
             }
             return AISnapshot.CourseSummary(year: course.year, label: yearLabel, subjects: subjects)
@@ -657,7 +663,8 @@ extension Library {
             return "Ya no llega al \(formatNumber(progress.threshold))"
         case .possible:
             guard let needed = progress.neededAverage else { return "En juego" }
-            return "Necesitas un \(String(format: "%.1f", needed)) de media"
+            let text = needed.formatted(.number.precision(.fractionLength(1)).locale(Locale(identifier: "es_ES")))
+            return "Necesitas un \(text) de media"
         }
     }
 
@@ -721,6 +728,6 @@ extension Library {
     private static func formatNumber(_ value: Double) -> String {
         let rounded = (value * 100).rounded() / 100
         if rounded == rounded.rounded(), abs(rounded) < 1e9 { return String(Int(rounded)) }
-        return String(rounded)
+        return String(rounded).replacingOccurrences(of: ".", with: ",")
     }
 }

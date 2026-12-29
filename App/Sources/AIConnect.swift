@@ -76,6 +76,8 @@ final class AIConnection {
     private let library: Library
     private var publishTask: Task<Void, Never>?
     private var lastPublishedData: Data?
+    /// Where it went: turned off and on again from another device, the new channel has nothing.
+    private var lastPublishedChannel: String?
     /// `error` came from `loadTokens`, which clears it once it gets through.
     private var isTokensError = false
 
@@ -115,16 +117,27 @@ final class AIConnection {
                     }
                 } catch AIConnectError.unauthorized {
                     // Already gone on the server (turned off from another device): just forget it.
-                    ChannelKeychain.delete()
+                    ChannelKeychain.forget(channel)
                 }
             }
-            self.isEnabled = false
-            self.tokens = []
-            self.hasLoadedTokens = false
-            self.lastPublished = nil
-            self.lastPublishedData = nil
-            UserDefaults.standard.removeObject(forKey: "aiLastPublished")
+            self.turnOff()
         }
+    }
+
+    private func turnOff() {
+        isEnabled = false
+        tokens = []
+        hasLoadedTokens = false
+        lastPublished = nil
+        lastPublishedData = nil
+        UserDefaults.standard.removeObject(forKey: "aiLastPublished")
+    }
+
+    /// The server doesn't know the channel used: it was turned off elsewhere. If it's been turned on
+    /// again since, the keychain already has the new one and this device follows it.
+    private func forgetChannel(_ used: ChannelKeychain.Channel?) {
+        if let used { ChannelKeychain.forget(used) }
+        if ChannelKeychain.load()?.hasAI != true { turnOff() }
     }
 
     /// «Borrar todos los datos»: the copy on the server and the log of changes go too. Without a
@@ -154,8 +167,7 @@ final class AIConnection {
     func refreshState() {
         let enabled = ChannelKeychain.load()?.hasAI ?? false
         if enabled != isEnabled {
-            isEnabled = enabled
-            if !enabled { tokens = [] }
+            if enabled { isEnabled = true } else { turnOff() }
         }
     }
 
@@ -188,32 +200,35 @@ final class AIConnection {
 
     func publishNow() async {
         guard isEnabled else { return }
+        let channel = ChannelKeychain.load()
         do {
             try await publish(force: false)
             error = nil
         } catch AIConnectError.unauthorized {
-            // The channel was deleted elsewhere: this device stops publishing to it.
-            ChannelKeychain.delete()
-            isEnabled = false
+            forgetChannel(channel)
         } catch {
             self.error = Self.describe(error)
         }
     }
 
     private func publish(force: Bool) async throws {
+        // Not read yet (the iPhone locked since it was turned on): an empty copy would replace the good one.
+        guard !library.isWaitingForFile else { return }
+        let channel = ChannelKeychain.load()
         var snapshot = library.aiSnapshot()
         // Until `moveOldSwitch` has turned each connection's permission off.
-        if ChannelKeychain.load()?.allowsAIChanges == false { snapshot.allowsChanges = false }
+        if channel?.allowsAIChanges == false { snapshot.allowsChanges = false }
         let data = try AISnapshot.encoder.encode(snapshot)
         // `generatedAt` changes every time: compare without it so an unchanged library isn't resent.
         var still = snapshot
         still.generatedAt = .distantPast
         let comparable = try AISnapshot.encoder.encode(still)
-        if !force, comparable == lastPublishedData, let lastPublished,
+        if !force, comparable == lastPublishedData, channel?.channelID == lastPublishedChannel, let lastPublished,
            Date.now.timeIntervalSince(lastPublished) < 3600 { return }
         struct Ok: Decodable { let ok: Bool? }
         let _: Ok = try await request("PUT", "/api/snapshot", body: data)
         lastPublishedData = comparable
+        lastPublishedChannel = channel?.channelID
         lastPublished = .now
         UserDefaults.standard.set(lastPublished, forKey: "aiLastPublished")
     }
@@ -221,9 +236,10 @@ final class AIConnection {
     // MARK: Changes from AIs
 
     /// Applies what AIs asked to change since the last look.
-    func checkForChanges() async {
-        guard isEnabled else { return }
-        await changes.check()
+    @discardableResult
+    func checkForChanges() async -> Int {
+        guard isEnabled else { return 0 }
+        return await changes.check()
     }
 
     // MARK: Links and tokens
@@ -247,6 +263,7 @@ final class AIConnection {
     func loadTokens() async {
         guard isEnabled else { return }
         struct List: Decodable { let tokens: [Token] }
+        let channel = ChannelKeychain.load()
         do {
             let list: List = try await request("GET", "/api/tokens")
             if tokens != list.tokens { tokens = list.tokens }
@@ -258,6 +275,9 @@ final class AIConnection {
             try await moveOldSwitch()
         } catch is CancellationError {
         } catch let error as URLError where error.code == .cancelled {
+        } catch AIConnectError.unauthorized {
+            forgetChannel(channel)
+            if !isEnabled { error = Self.describe(AIConnectError.unauthorized) }
         } catch {
             self.error = Self.describe(error)
             isTokensError = true
@@ -321,10 +341,10 @@ final class AIConnection {
         }
     }
 
-    /// Tells the page not to wait. Without a channel there's no way to: it expires by itself.
+    /// Tells the page not to wait. Saying no needs no channel.
     func refuse(_ link: IncomingLink) async {
         struct Answer: Encodable { let approve = false }
-        try? await GradeServer.send("POST", "/api/links/\(link.id)", body: try? JSONEncoder().encode(Answer()))
+        try? await GradeServer.send("POST", "/api/links/\(link.id)", body: try? JSONEncoder().encode(Answer()), authorized: ChannelKeychain.load() != nil)
     }
 
     func createToken(name: String, canWrite: Bool = false) async -> NewToken? {
@@ -369,6 +389,8 @@ final class AIConnection {
 
     static func describe(_ error: Error) -> String {
         switch error {
+        case AIConnectError.server(409): "Has llegado al máximo de claves. Borra alguna que ya no uses."
+        case AIConnectError.server(429): "Demasiados intentos seguidos. Prueba en un rato."
         case AIConnectError.server(let status): "El servidor de Grade ha dado un error (\(status)). Prueba en un rato."
         case AIConnectError.unauthorized: "Se ha desactivado desde otro dispositivo. Vuelve a activarlo."
         case let error as URLError where error.code == .notConnectedToInternet: "Sin conexión a internet."
@@ -450,7 +472,10 @@ enum ChannelKeychain {
 
     static func save(_ channel: Channel) throws {
         let data = try JSONEncoder().encode(channel)
-        SecItemDelete(base as CFDictionary)
+        // Changed in place: deleting it first could leave no channel, and the deletion reaches every device.
+        let updated = SecItemUpdate(base as CFDictionary, [kSecValueData as String: data] as CFDictionary)
+        if updated == errSecSuccess { return }
+        guard updated == errSecItemNotFound else { throw AIConnectError.server(Int(updated)) }
         var item = base
         item[kSecValueData as String] = data
         item[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlock
@@ -460,6 +485,11 @@ enum ChannelKeychain {
 
     static func delete() {
         SecItemDelete(base as CFDictionary)
+    }
+
+    /// Deletes it unless another device has already put a new one in its place.
+    static func forget(_ channel: Channel) {
+        if load()?.writeToken == channel.writeToken { delete() }
     }
 }
 
@@ -473,6 +503,15 @@ enum GradeServer {
         if let local = ProcessInfo.processInfo.environment["GRADE_SERVER"].flatMap(URL.init(string:)) { return local }
         #endif
         return URL(string: "https://mcp.grade.migueltaibo.com")!
+    }()
+
+    /// A random number for this device, so the server gives waiting changes to one device at a time.
+    private static let device: String = {
+        let key = "aiDevice"
+        if let saved = UserDefaults.standard.string(forKey: key) { return saved }
+        let new = UUID().uuidString
+        UserDefaults.standard.set(new, forKey: key)
+        return new
     }()
 
     /// A channel to write to: the one in the keychain, or a new one.
@@ -501,6 +540,7 @@ enum GradeServer {
         if authorized {
             guard let channel = ChannelKeychain.load() else { throw AIConnectError.unauthorized }
             request.setValue("Bearer \(channel.writeToken)", forHTTPHeaderField: "Authorization")
+            request.setValue(device, forHTTPHeaderField: "X-Grade-Device")
         }
         let (data, response) = try await URLSession.shared.data(for: request)
         let status = (response as? HTTPURLResponse)?.statusCode ?? 0
@@ -510,8 +550,8 @@ enum GradeServer {
     }
 
     /// For calls whose answer is just «ok».
-    static func send(_ method: String, _ path: String, body: Data? = nil, contentType: String = "application/json") async throws {
+    static func send(_ method: String, _ path: String, body: Data? = nil, contentType: String = "application/json", authorized: Bool = true) async throws {
         struct Ok: Decodable { let ok: Bool? }
-        let _: Ok = try await request(method, path, body: body, contentType: contentType)
+        let _: Ok = try await request(method, path, body: body, contentType: contentType, authorized: authorized)
     }
 }

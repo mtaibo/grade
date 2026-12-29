@@ -282,6 +282,11 @@ private struct AIChangesView: View {
                     }
                 }
             }
+            if !days.isEmpty {
+                Section {} footer: {
+                    Text("Aquí salen los cambios que ha aplicado este dispositivo. Los que aplique otro se deshacen desde él.")
+                }
+            }
         }
         .overlay {
             if connection.changes.log.isEmpty {

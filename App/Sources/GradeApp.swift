@@ -36,7 +36,11 @@ struct GradeApp: App {
         let cloud = CloudSync(library: library)
         let ai = AIConnection(library: library)
         #if os(iOS)
-        DailyRefresh.checkAIChanges = { await ai.checkForChanges() }
+        // On top of what the other devices did, and up to iCloud before iOS stops the app.
+        DailyRefresh.checkAIChanges = {
+            await cloud.refresh()
+            if await ai.checkForChanges() > 0 { await cloud.syncNow() }
+        }
         #endif
         #if os(iOS)
         let watchLink = WatchLink(library: library)
@@ -151,10 +155,12 @@ struct GradeApp: App {
             switch phase {
             case .active:
                 library.reloadIfNeeded()
-                Task { await cloud.refreshOnOpening() }
                 Task {
+                    async let latest: Void = cloud.refreshOnOpening()
                     await ai.finishPending()
                     ai.publishIfStale()
+                    // An AI's changes go on top of what the other devices did, not of an old copy.
+                    await latest
                     await ai.checkForChanges()
                 }
             case .background:

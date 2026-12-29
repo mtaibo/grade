@@ -149,7 +149,7 @@ export async function handleRequest(
   }
   // Changes asked for by AIs, applied by the app
   else if (path === "/api/operations" && request.method === "GET") {
-    response = await handleListOperations(request, env.DB);
+    response = await handleListOperations(request, env.DB, nowMs);
   } else if (path.startsWith("/api/operations/") && request.method === "POST") {
     const opId = safeDecodeURIComponent(path.slice("/api/operations/".length));
     response = opId
@@ -184,7 +184,13 @@ function withCors(response: Response): Response {
 }
 
 export default {
-  fetch(request: Request, env: Env): Promise<Response> {
-    return handleRequest(request, env);
+  async fetch(request: Request, env: Env): Promise<Response> {
+    try {
+      return await handleRequest(request, env);
+    } catch (e) {
+      console.error("Request failed", e);
+      const response = jsonResponse({ error: "server_error" }, 500);
+      return isCorsPublicPath(new URL(request.url).pathname) ? withCors(response) : response;
+    }
   },
 };

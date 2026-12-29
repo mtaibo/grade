@@ -1809,8 +1809,8 @@ describe("grade-mcp worker", () => {
       assert.equal(page.status, 200);
       assert.ok(page.html.includes(`href="grade://link?id=${page.id}"`));
       assert.doesNotMatch(page.html, /<svg/);
-      const poll = async () =>
-        (await (await req(env, "/oauth/link/status", json({ id: page.id, secret: page.secret }), now)).json()) as { status: string; redirect?: string };
+      const poll = async (at = now) =>
+        (await (await req(env, "/oauth/link/status", json({ id: page.id, secret: page.secret }), at)).json()) as { status: string; redirect?: string };
       assert.equal((await poll()).status, "pending");
 
       const seen = (await (await req(env, `/api/links/${page.id}`, {}, now)).json()) as { clientName: string; destination: string; choices: number[] };
@@ -1823,6 +1823,8 @@ describe("grade-mcp worker", () => {
       const answer = json({ approve: true, number: page.number, canWrite: false });
       assert.equal((await req(env, `/api/links/${page.id}`, answer, now)).status, 401);
       assert.equal((await req(env, `/api/links/${page.id}`, json({ approve: true, number: page.number, canWrite: false }, auth), now)).status, 200);
+      // The app asking twice, because it didn't get the first answer, is still a yes.
+      assert.equal((await req(env, `/api/links/${page.id}`, json({ approve: true, number: page.number, canWrite: false }, auth), now)).status, 200);
       const thief = (await (await req(env, "/oauth/link/status", json({ id: page.id, secret: "guess" }), now)).json()) as { status: string };
       assert.equal(thief.status, "expired");
 
@@ -1831,7 +1833,9 @@ describe("grade-mcp worker", () => {
       const redirect = new URL(done.redirect!);
       assert.equal(redirect.origin + redirect.pathname, CALLBACK);
       assert.equal(redirect.searchParams.get("state"), "s&1");
-      assert.equal((await poll()).status, "expired");
+      // Lost on the way, it can be collected again for a minute; afterwards nobody can.
+      assert.equal((await poll()).status, "approved");
+      assert.equal((await poll(new Date(now.getTime() + 61_000))).status, "expired");
 
       const token = (await (await req(env, "/oauth/token", {
         method: "POST",
@@ -1872,6 +1876,11 @@ describe("grade-mcp worker", () => {
       const refused = await openPage(env, now);
       assert.equal((await req(env, `/api/links/${refused.id}`, json({ approve: false }, auth), now)).status, 200);
       assert.equal(await status(refused), "denied");
+
+      // Whoever never turned the connector on can say no too.
+      const stranger = await openPage(env, now);
+      assert.equal((await req(env, `/api/links/${stranger.id}`, json({ approve: false }), now)).status, 200);
+      assert.equal(await status(stranger), "denied");
 
       const old = await openPage(env, now);
       const later = new Date(now.getTime() + 11 * 60_000);
@@ -1982,7 +1991,7 @@ describe("grade-mcp worker", () => {
     const read = (name: string) => readFileSync(new URL(`../${name}`, import.meta.url), "utf8");
     const columns = (db: DatabaseSync) =>
       Object.fromEntries(
-        ["pairing_codes", "operations", "oauth_clients", "link_requests"].map((table) => [
+        ["channels", "pairing_codes", "operations", "oauth_clients", "link_requests"].map((table) => [
           table,
           (db.prepare(`SELECT name FROM pragma_table_info('${table}') ORDER BY name`).all() as Array<{ name: string }>).map((c) => c.name),
         ]),
@@ -1990,11 +1999,338 @@ describe("grade-mcp worker", () => {
     const fresh = new DatabaseSync(":memory:");
     fresh.exec(SCHEMA_SQL);
     const old = new DatabaseSync(":memory:");
-    old.exec(`CREATE TABLE channels (id TEXT PRIMARY KEY);
+    old.exec(`CREATE TABLE channels (id TEXT PRIMARY KEY, write_token_hash TEXT, snapshot_json TEXT, allows_changes INTEGER, updated_at INTEGER, created_at INTEGER);
       CREATE TABLE pairing_codes (code_hash TEXT, channel_id TEXT, expires_at INTEGER, created_at INTEGER);
       CREATE TABLE oauth_clients (client_id TEXT PRIMARY KEY, client_name TEXT, redirect_uris TEXT, created_at INTEGER);
       CREATE TABLE operations (id TEXT, channel_id TEXT, tool TEXT, args_json TEXT, summary TEXT, client_name TEXT, status TEXT, message TEXT, created_at INTEGER, applied_at INTEGER);`);
     old.exec(read("migrations/0005_link_requests.sql"));
+    old.exec(read("migrations/0006_operation_lease.sql"));
     assert.deepEqual(columns(old), columns(fresh));
+  });
+
+  // MARK: - Changes that build on others still waiting
+
+  const NOW = new Date("2026-12-30T10:00:00Z");
+  const PHYSICS = "AAAAAAAA-0000-0000-0000-000000000001";
+  const LAB = "AAAAAAAA-0000-0000-0000-0000000000A1";
+  const FINAL = "AAAAAAAA-0000-0000-0000-0000000000A2";
+
+  /** A subject with ids, an extraordinary sitting that carries a grade over, and dates that last. */
+  function physicsSnapshot(change: Partial<AISnapshot> = {}): AISnapshot {
+    const snapshot = sampleSnapshot();
+    const sitting = (session: "ordinary" | "extraordinary", label: string) => ({
+      session, label, isNotPresented: false, worst: 0, best: 10, threshold: 5, status: "possible" as const,
+      enteredCount: 1, leafCount: 2, isComplete: false, verdict: "En juego",
+      ...(session === "ordinary" ? { examDate: "2027-01-20T09:00:00Z", examEndDate: "2027-01-20T11:30:00Z" } : {}),
+      evaluation: {
+        id: "root", kind: "group" as const, name: "Nota final", combination: "weightedAverage",
+        children: [
+          {
+            id: LAB, kind: "grade" as const, name: "Prácticas", weight: 0.4, scaleMax: 10,
+            grade: { value: 8, outOf: 10, normalized: 8, carriedOver: session === "extraordinary", locked: session === "extraordinary" },
+          },
+          { id: FINAL, kind: "grade" as const, name: "Examen final", weight: 0.6, scaleMax: 10, isFinalExam: true },
+        ],
+      },
+    });
+    snapshot.courses[1].subjects.push({
+      ...structuredClone(snapshot.courses[1].subjects[0]),
+      id: PHYSICS, name: "Física", annotations: "",
+      ordinary: sitting("ordinary", "Ordinaria"),
+      extraordinary: sitting("extraordinary", "Extraordinaria"),
+      hasOwnExtraordinary: false,
+    });
+    return { ...snapshot, timeZone: "Europe/Madrid", chainsChanges: true, ...change };
+  }
+
+  async function connected(snapshot: AISnapshot = physicsSnapshot()) {
+    const env = createTestEnv();
+    const auth = await makeChannel(env, NOW, snapshot);
+    const { token } = (await (await req(env, "/api/tokens", json({ name: "IA" }, auth), NOW)).json()) as { token: string };
+    const rpc = async (body: unknown) => req(env, "/mcp", json(body, { Authorization: `Bearer ${token}` }), NOW);
+    const call = async (name: string, args: Record<string, unknown> = {}) => {
+      const { result } = (await (await rpc({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name, arguments: args } })).json()) as {
+        result: { isError?: boolean; content: Array<{ text: string }> };
+      };
+      const text = result.content[0].text;
+      return result.isError ? { error: text } : JSON.parse(text);
+    };
+    const poll = async (device?: string, at = NOW) =>
+      ((await (await req(env, "/api/operations", { headers: { ...auth, ...(device ? { "X-Grade-Device": device } : {}) } }, at)).json()) as {
+        operations: Array<{ id: string; tool: string; args: Record<string, any>; summary: string }>;
+      }).operations;
+    const ack = (id: string, device?: string, at = NOW) =>
+      req(env, `/api/operations/${id}`, json({ status: "applied" }, { ...auth, ...(device ? { "X-Grade-Device": device } : {}) }), at);
+    const publish = (next: AISnapshot) => req(env, "/api/snapshot", { method: "PUT", headers: auth, body: JSON.stringify(next) }, NOW);
+    return { env, auth, rpc, call, poll, ack, publish };
+  }
+
+  it("lets a subject just added be changed before Grade opens", async () => {
+    const { call, poll } = await connected();
+    const added = await call("add_subject", {
+      name: "Redes", year: 2, term: 2, credits: 6,
+      evaluation: { kind: "group", name: "Nota final", children: [
+        { id: "ex", kind: "grade", name: "Examen", weight: 60, is_final_exam: true },
+        { id: "lab", kind: "grade", name: "Laboratorio", weight: 40, minimum: { threshold: 4, consequence: "everything_goes_to", target: "ex" } },
+      ] },
+    });
+    assert.ok(added.queued, added.error);
+    assert.match((await call("add_subject", { name: "redes", year: 2, credits: 6 })).error, /already queued/);
+
+    assert.ok((await call("set_grade", { subject: "Redes", item: "Laboratorio", value: 7.5 })).queued);
+    assert.ok((await call("set_date", { subject: "Redes", item: "Examen", date: "2027-06-01T10:00", end: "2027-06-01T12:00" })).queued);
+    assert.ok((await call("set_notes", { subject: "Redes", text: "Aula 3" })).queued);
+    const item = await call("edit_evaluation", {
+      action: "add", subject: "Redes", item: { kind: "grade", name: "Test", weight: 20 }, rebalance: true,
+    });
+    assert.ok(item.queued, item.error);
+    assert.ok((await call("set_grade", { subject: "Redes", item: "Test", value: 9 })).queued);
+    assert.ok((await call("edit_evaluation", { action: "update", subject: "Redes", item: "Test", name: "Test 1" })).queued);
+    assert.match((await call("set_grade", { subject: "Redes", item: "Test", value: 4 })).change, /Test 1/);
+
+    const waiting = await poll();
+    const [first] = waiting;
+    assert.equal(first.id, added.id);
+    assert.equal(first.args.term, 4);
+    // Ids the AI made up become ones the app can keep, and what pointed at them follows.
+    const [exam, lab] = first.args.evaluation.children;
+    assert.match(exam.id, /^[0-9A-F-]{36}$/);
+    assert.equal(lab.minimum.target, exam.id);
+    for (const { args } of waiting.slice(1)) assert.equal(args.subjectID, added.id);
+    assert.equal(waiting[4].args.addItem.siblingWeights[lab.id], 0.32);
+
+    const detail = await call("get_subject", { subject: "redes" });
+    assert.equal(detail.queued, true);
+    assert.equal(detail.pendingChanges.length, waiting.length);
+    const test = detail.ordinary.evaluation.children.find((c: { name: string }) => c.name === "Test 1");
+    assert.equal(test.grade.value, 4);
+    assert.equal(detail.ordinary.evaluation.children[0].date, "2027-06-01T10:00+02:00");
+    assert.equal((await call("list_subjects")).pendingChanges.length, waiting.length);
+  });
+
+  it("says what to do when an older Grade can't follow a subject that's waiting", async () => {
+    const { call, poll } = await connected(physicsSnapshot({ chainsChanges: undefined }));
+    assert.ok((await call("add_subject", { name: "Redes", year: 2, credits: 6 })).queued);
+    assert.match((await call("set_grade", { subject: "Redes", item: "Examen", value: 7 })).error, /queued.*don't retry.*open Grade/s);
+    assert.equal((await poll()).length, 1);
+    // A subject that already exists can be changed several times, whatever the version.
+    assert.ok((await call("edit_evaluation", { action: "add", subject: "Física", item: { kind: "grade", name: "Test", weight: 10 }, rebalance: true })).queued);
+    assert.ok((await call("set_grade", { subject: "Física", item: "Test", value: 7 })).queued);
+  });
+
+  it("shows waiting changes next to the current figures", async () => {
+    const { call } = await connected();
+    await call("set_grade", { subject: "Física", item: "Examen final", value: 6.5 });
+    const detail = await call("get_subject", { subject: "Física" });
+    assert.match(detail.pendingChanges[0].change, /6,5/);
+    assert.equal(detail.ordinary.evaluation.children[1].grade, undefined);
+    assert.equal(detail.afterPendingChanges.ordinary.evaluation.children[1].grade.value, 6.5);
+    assert.equal((await call("get_subject", { subject: "Estadística" })).pendingChanges, undefined);
+  });
+
+  it("counts a change once while it's both published and waiting", async () => {
+    const { call, publish } = await connected();
+    const added = await call("add_subject", { name: "Redes", year: 2, credits: 6 });
+    const next = physicsSnapshot();
+    next.courses[1].subjects.push({ ...structuredClone(next.courses[1].subjects[1]), id: added.id.toUpperCase(), name: "Redes" });
+    await publish(next);
+    assert.ok((await call("set_grade", { subject: "Redes", item: "Examen final", value: 7 })).queued);
+    const detail = await call("get_subject", { subject: "Redes" });
+    assert.equal(detail.queued, undefined);
+    assert.equal(detail.pendingChanges.length, 2);
+  });
+
+  it("queues the same change once, and again after another", async () => {
+    const { call, poll } = await connected();
+    const first = await call("set_grade", { subject: "Física", item: "Examen final", value: 5 });
+    const again = await call("set_grade", { subject: "Física", item: "Examen final", value: 5 });
+    assert.equal(again.id, first.id);
+    assert.equal(again.alreadyQueued, true);
+    await call("set_grade", { subject: "Física", item: "Examen final", value: 6 });
+    await call("set_grade", { subject: "Física", item: "Examen final", value: 5 });
+    assert.equal((await poll()).length, 3);
+  });
+
+  it("gives waiting changes to one device at a time", async () => {
+    const { call, poll, ack } = await connected();
+    const at = (seconds: number) => new Date(NOW.getTime() + seconds * 1000);
+    assert.equal((await poll("mac")).length, 0);
+    await call("set_grade", { subject: "Física", item: "Examen final", value: 5 });
+    await call("set_notes", { subject: "Física", text: "Hola" });
+
+    const [first, second] = await poll("phone");
+    assert.equal((await poll("mac", at(5))).length, 0);
+    assert.equal((await poll("phone", at(5))).length, 2);
+    // Each one applied keeps the turn a little longer, so it reaches the other devices first.
+    assert.equal((await ack(first.id, "phone", at(40))).status, 200);
+    assert.equal((await poll("mac", at(60))).length, 0);
+    assert.deepEqual((await poll("mac", at(86))).map((o) => o.id), [second.id]);
+    assert.equal((await poll("phone", at(90))).length, 0);
+    // One that applied it before losing the turn can still say so.
+    assert.equal((await ack(second.id, "phone", at(91))).status, 200);
+  });
+
+  it("keeps an exam's length when it moves and takes the dates it gives out", async () => {
+    const { call, poll } = await connected();
+    const listed = (await call("list_subjects", { year: 2 })).subjects.find((s: { name: string }) => s.name === "Física");
+    assert.equal(listed.examDate, "2027-01-20T10:00+01:00");
+    assert.match((await call("set_date", { subject: "Física", date: "2027-07-01T16:00" })).change, /el 01\/07\/2027 de 16:00 a 18:30$/);
+    // Moved again before Grade opens, it still lasts the same.
+    assert.match((await call("set_date", { subject: "Física", date: "2027-07-02T09:00" })).change, /de 09:00 a 11:30$/);
+    await call("set_date", { subject: "Física", date: "2027-07-02T09:00", end: null });
+    await call("set_date", { subject: "Física", date: "2027-07-03T08:00:00Z" });
+    const waiting = await poll();
+    assert.equal(waiting[2].args.end, null);
+    assert.equal(waiting[3].args.date, "2027-07-03T10:00");
+    assert.match((await call("set_date", { subject: "Física", date: "2027-02-30" })).error, /date/);
+    assert.match((await call("set_date", { subject: "Estadística", sitting: "extraordinary", date: "2027-07-02" })).error, /extraordinary/);
+  });
+
+  it("explains grades that can't be set in the extraordinary sitting", async () => {
+    const { call } = await connected();
+    assert.match((await call("set_grade", { subject: "Física", item: "Prácticas", value: 9, sitting: "extraordinary" })).error, /can't be retaken/);
+    const improvable = physicsSnapshot();
+    improvable.courses[1].subjects[1].extraordinary!.evaluation.children![0].grade!.locked = false;
+    const other = await connected(improvable);
+    assert.match((await other.call("set_grade", { subject: "Física", item: "Prácticas", value: null, sitting: "extraordinary" })).error, /no grade of its own/);
+    assert.ok((await other.call("set_grade", { subject: "Física", item: "Prácticas", value: 9, sitting: "extraordinary" })).queued);
+  });
+
+  it("asks which one when a name fits several", async () => {
+    const snapshot = physicsSnapshot();
+    const copy = structuredClone(snapshot.courses[1].subjects[1]);
+    snapshot.courses[1].subjects.push({ ...copy, id: "AAAAAAAA-0000-0000-0000-000000000002", name: "Física II" });
+    snapshot.courses[0].subjects.push({ ...copy, id: "AAAAAAAA-0000-0000-0000-000000000003", name: "Física II" });
+    const { call } = await connected(snapshot);
+    assert.equal((await call("get_subject", { subject: "física" })).name, "Física");
+    for (const tool of ["get_subject", "set_notes"]) {
+      const { error } = await call(tool, { subject: "física ii", text: "x" });
+      assert.match(error, /Multiple subjects.*000000000002.*|Multiple subjects.*000000000003/);
+      assert.match((await call(tool, { subject: "fís", text: "x" })).error, /Multiple subjects/);
+    }
+    assert.ok((await call("set_notes", { subject: "AAAAAAAA-0000-0000-0000-000000000002", text: "x" })).queued);
+    assert.match((await call("set_grade", { subject: "Física", item: "a", value: 5 })).error, /Several items.*Prácticas, Examen final/);
+    assert.match((await call("set_grade", { subject: "Física", item: "Nota final", value: 5 })).error, /is a group/);
+  });
+
+  it("checks what a new subject says", async () => {
+    const { call, poll } = await connected();
+    const add = (more: Record<string, unknown>) => call("add_subject", { name: "Redes", year: 2, credits: 6, ...more });
+    assert.match((await add({ term: 5 })).error, /1 to 2.*3 to 4/);
+    assert.match((await add({ items: "Examen" })).error, /must be an array/);
+    assert.match((await add({ items: [null] })).error, /must be an object/);
+    assert.match((await add({ items: [{ name: "Examen", weight: 100, kind: "oral" }] })).error, /kind/);
+    assert.match((await call("set_notes", { subject: "Física", text: "x".repeat(5001) })).error, /5001/);
+    assert.ok((await add({ term: 3 })).queued);
+    assert.equal((await poll())[0].args.term, 3);
+  });
+
+  it("refuses evaluation changes that could mean two things or lead nowhere", async () => {
+    const { call, poll } = await connected();
+    const edit = (action: string, args: Record<string, unknown>) => call("edit_evaluation", { action, subject: "Física", ...args });
+    assert.match((await edit("update", { item: "Prácticas", weight: 1, rebalance: true })).error, /1%.*100%/);
+    assert.match((await edit("replace", {
+      evaluation: { kind: "group", name: "Nota final", children: [
+        { id: LAB, kind: "grade", name: "A", weight: 50 }, { id: LAB, kind: "grade", name: "B", weight: 50 },
+      ] },
+    })).error, /Two items have the id/);
+    assert.match((await edit("replace", {
+      evaluation: { kind: "grade", name: "Todo", minimum: { threshold: 4, consequence: "weight_goes_to", target: "X" } },
+    })).error, /whole evaluation|sibling/);
+
+    // Weights given for some and the rest shared out as they were.
+    await edit("add", { item: { kind: "grade", name: "Test", weight: 20 }, rebalance: true });
+    const change = await edit("update", { item: "Test", weight: 10, rebalance: true, sibling_weights: { "Prácticas": 30 } });
+    assert.match(change.change, /peso 10 %/);
+    const waiting = await poll();
+    assert.deepEqual(waiting[1].args.updateItem.siblingWeights, { [LAB]: 0.3, [FINAL]: 0.6 });
+
+    const gone = await edit("remove", { item: "Prácticas", rebalance: true, sitting: "extraordinary", dry_run: true });
+    // The grade it shows there is the ordinary one, which stays.
+    assert.deepEqual(gone.lostGrades ?? [], []);
+  });
+
+  it("keeps grades by name when an evaluation comes back without ids", async () => {
+    const { call, poll } = await connected();
+    await call("add_subject", { name: "Redes", year: 2, credits: 6 });
+    await call("set_grade", { subject: "Redes", item: "Examen", value: 7 });
+    const replace = (children: unknown[]) => call("edit_evaluation", {
+      action: "replace", subject: "Redes", evaluation: { kind: "group", name: "Nota", children },
+    });
+    const kept = await replace([{ kind: "grade", name: "Examen", weight: 60 }, { kind: "grade", name: "Lab", weight: 40 }]);
+    assert.deepEqual(kept.lostGrades ?? [], []);
+    assert.match((await poll())[0].args.items[0].id, /^[0-9A-F-]{36}$/);
+    const after = (await call("get_subject", { subject: "Redes" })).ordinary.evaluation.children;
+    assert.equal(after[0].grade.value, 7);
+    const renamed = await replace([{ kind: "grade", name: "Final", weight: 60, id: after[0].id }, { kind: "grade", name: "Examen", weight: 40 }]);
+    assert.deepEqual(renamed.lostGrades ?? [], []);
+    const last = (await call("get_subject", { subject: "Redes" })).ordinary.evaluation.children;
+    assert.equal(last[0].grade.value, 7);
+    assert.equal(last[1].grade, undefined);
+  });
+
+  it("follows edits of one sitting without touching the other", async () => {
+    const { call } = await connected();
+    const edit = (args: Record<string, unknown>) => call("edit_evaluation", { action: "update", subject: "Física", ...args });
+    await edit({ item: "Examen final", name: "Examen de julio", sitting: "extraordinary" });
+    await edit({ item: "Examen final", name: "Examen de enero" });
+    const after = (await call("get_subject", { subject: "Física" })).afterPendingChanges;
+    assert.equal(after.ordinary.evaluation.children[1].name, "Examen de enero");
+    assert.equal(after.extraordinary.evaluation.children[1].name, "Examen de julio");
+    assert.ok((await call("set_grade", { subject: "Física", item: "Examen de julio", value: 5, sitting: "extraordinary" })).queued);
+    assert.match((await call("set_grade", { subject: "Física", item: "Examen de julio", value: 5 })).error, /no item/);
+  });
+
+  it("does nothing for calls nobody waits for, and answers when something breaks", async () => {
+    const { env, rpc, poll } = await connected();
+    const params = { name: "set_notes", arguments: { subject: "Física", text: "x" } };
+    assert.equal((await rpc({ jsonrpc: "2.0", method: "tools/call", params })).status, 202);
+    assert.equal((await poll()).length, 0);
+    const init = (await (await rpc({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2099-01-01" } })).json()) as any;
+    assert.equal(init.result.protocolVersion, "2025-06-18");
+
+    const prepare = env.DB.prepare.bind(env.DB);
+    env.DB.prepare = (query) => {
+      if (query.includes("INSERT INTO operations")) throw new Error("D1 is down");
+      return prepare(query);
+    };
+    const original = console.error;
+    console.error = () => {};
+    try {
+      const broken = (await (await rpc({ jsonrpc: "2.0", id: 7, method: "tools/call", params })).json()) as any;
+      assert.equal(broken.id, 7);
+      assert.match(broken.error.message, /Try again/);
+    } finally {
+      console.error = original;
+    }
+  });
+
+  it("keeps the newest connections of an AI that links over and over", async () => {
+    const env = createTestEnv();
+    const auth = await makeChannel(env, NOW);
+    const metadata = stubMetadata({ client_id: CLAUDE_ID, client_name: "Claude", redirect_uris: [CALLBACK] });
+    try {
+      for (let i = 0; i < 52; i++) {
+        const at = new Date(NOW.getTime() + i * 3_600_000);
+        const page = await openPage(env, at);
+        await req(env, `/api/links/${page.id}`, json({ approve: true, number: page.number, canWrite: true }, auth), at);
+        const { redirect } = (await (await req(env, "/oauth/link/status", json({ id: page.id, secret: page.secret }), at)).json()) as { redirect: string };
+        const res = await req(env, "/oauth/token", {
+          method: "POST",
+          body: new URLSearchParams({
+            grant_type: "authorization_code", code: new URL(redirect).searchParams.get("code")!, redirect_uri: CALLBACK,
+            client_id: CLAUDE_ID, code_verifier: "a-verifier-for-links",
+          }),
+        }, at);
+        assert.equal(res.status, 200);
+      }
+      const { tokens } = (await (await req(env, "/api/tokens", { headers: auth }, NOW)).json()) as { tokens: Array<{ createdAt: number }> };
+      assert.equal(tokens.length, 50);
+      assert.ok(tokens.every((t) => t.createdAt >= NOW.getTime() + 2 * 3_600_000));
+      // They don't take the room of the keys made by hand.
+      assert.equal((await req(env, "/api/tokens", json({ name: "Mía" }, auth), NOW)).status, 201);
+    } finally {
+      metadata.restore();
+    }
   });
 });
